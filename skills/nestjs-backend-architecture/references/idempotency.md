@@ -1,6 +1,6 @@
 # Idempotency
 
-Contents: [Why it is mandatory](#why-it-is-mandatory) · [Layer 1: dedupe at the edge](#layer-1-dedupe-at-the-edge) · [The claim-before-process trap](#the-claim-before-process-trap) · [Layer 2: idempotent operations](#layer-2-idempotent-operations) · [Projections: timestamp guard](#projections-timestamp-guard) · [API idempotency keys](#api-idempotency-keys) · [Rules](#rules)
+Contents: [Why it is mandatory](#why-it-is-mandatory) · [With Nest packages](#with-nest-packages) · [Layer 1: dedupe at the edge](#layer-1-dedupe-at-the-edge) · [The claim-before-process trap](#the-claim-before-process-trap) · [Layer 2: idempotent operations](#layer-2-idempotent-operations) · [Projections: timestamp guard](#projections-timestamp-guard) · [API idempotency keys](#api-idempotency-keys) · [Rules](#rules)
 
 ## Why it is mandatory
 
@@ -10,7 +10,50 @@ Processing the same message twice must have the same effect as processing it onc
 
 Defend in **two layers** — never trust just one.
 
-## Layer 1: dedupe at the edge
+## With Nest packages
+
+On Nest 11+ the two edges have first-party tools; Layer 2 below is unchanged and still mandatory.
+
+**Consumers: `OutboxInbox` from `@nestjs/outbox`.** Works in any consumer, including `@ssut/nestjs-sqs`, because it is a plain service. Record the message id in the **same transaction** as the business write; a duplicate skips the work:
+
+```ts
+@SqsMessageHandler('ledger-payment-created', false)
+async handle(message: Message): Promise<void> {
+  const event = parseEnvelope<PaymentCreatedData>(message);
+
+  const outcome = await this.dataSource.transaction((manager) =>
+    this.inbox.processInTransaction(manager, 'ledger', event.eventId, () =>
+      this.postEntry.execute({ paymentId: event.data.paymentId, amountCents: event.data.amountCents, sourceEventId: event.eventId }, manager),
+    ),
+  );
+
+  if (outcome.duplicate) {
+    this.logger.debug({ message: 'payment-created.duplicate-skipped', eventId: event.eventId }, PaymentCreatedConsumer.name);
+  }
+}
+```
+
+That closes the `contains`/`add` race of the hand-rolled version. When the side effect is outside the database (an e-mail, a vendor call), use `inbox.process(consumer, id, work)`: it records only after `work` succeeds. Requires `OutboxModule` with a store registered; a consumer-only app sets `relay: { enabled: false }`. Prune with a cron: `inbox.prune('30d')`.
+
+**HTTP (and Nest microservice handlers): `@nestjs/idempotency`.** Replaces the hand-built key table and interceptor of [API idempotency keys](#api-idempotency-keys):
+
+```ts
+IdempotencyModule.forRoot({ scope: (req: { user?: User }) => req.user?.id }) // root module, once
+
+@Post(':id/pay')
+@Idempotent({ required: true })
+pay(@Param('id') id: string, @Body() dto: PayOrderDto) { … }
+```
+
+- It fingerprints scope + method + URL + body; same key + different request → `422 IDEMPOTENCY_KEY_REUSED`; first request still running → `409 IDEMPOTENCY_KEY_IN_USE` with `Retry-After`; `required: true` without a key → `400`.
+- Always set `scope` (per user/tenant) except where one namespace is deliberate (provider webhooks: `scope: false`).
+- The package ships **no** store: implement `IdempotencyStore` (4 methods) on Postgres or Redis in `infrastructure/`. In production it refuses to start in memory.
+- `@Idempotent()` works on `@EventPattern` handlers (`keyFrom` the envelope's `eventId`), **not** on `@ssut/nestjs-sqs` handlers, which are outside Nest's pipeline — use `OutboxInbox` there.
+- With `@nestjs/resilience`, import `IdempotencyModule` before `ResilienceModule` so its interceptor is outermost.
+
+Docs: `docs.nestjs.com/reliability/idempotency`, `docs.nestjs.com/reliability/outbox`.
+
+## Layer 1: dedupe at the edge (hand-rolled)
 
 Skip messages already processed successfully, and mark a message as processed **only after** the work succeeded:
 
@@ -106,8 +149,8 @@ Send an idempotency key to vendors too when they support it, derived from our ow
 
 ## Rules
 
-- Every consumer is idempotent. No exceptions.
+- Every consumer is idempotent. No exceptions. On Nest 11+ via `OutboxInbox`, otherwise `ProcessedMessages`.
 - Mark processed after success, or inside the same transaction — never claim before.
 - Every saga step and every compensation is idempotent (`platform/saga.md`).
 - Prefer natural keys over generated ones when they identify the same logical operation.
-- Money-moving endpoints require `Idempotency-Key`.
+- Money-moving endpoints require `Idempotency-Key` (`@Idempotent({ required: true })` on Nest 11+).

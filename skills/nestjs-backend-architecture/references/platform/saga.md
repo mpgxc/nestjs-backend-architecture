@@ -1,6 +1,6 @@
 # Saga Pattern
 
-Contents: [Why sagas](#why-sagas) · [Orchestrated](#orchestrated) · [Persisting saga state](#persisting-saga-state) · [Reconciliation](#reconciliation) · [Choreographed](#choreographed) · [Choosing](#choosing) · [Compensation rules](#compensation-rules)
+Contents: [Why sagas](#why-sagas) · [Orchestrated](#orchestrated) · [Persisting saga state](#persisting-saga-state) · [With @nestjs/workflows](#with-nestjsworkflows) · [Reconciliation](#reconciliation) · [Choreographed](#choreographed) · [Choosing](#choosing) · [Compensation rules](#compensation-rules)
 
 ## Why sagas
 
@@ -111,6 +111,44 @@ Record the step **before** executing it and the result **after**. Recovery then 
 For long flows, drive transitions through queues instead of one in-process loop: each step completion enqueues the next, giving durability and retries for free.
 
 **Add timeouts.** A step that never answers must eventually trip compensation or reconciliation, or the saga holds reservations forever.
+
+## With @nestjs/workflows
+
+On Nest 11+ a new orchestrated saga is a durable workflow (`@nestjs/workflows`, docs: `docs.nestjs.com/reliability/workflows`) instead of `saga_instances` + queue chaining + a timeout cron. The package journals each step in Postgres (schema `nest_workflows`), retries it (3 attempts, exponential), runs `compensate` in reverse order when the run fails, and resumes on another replica after a crash. Long waits (`ctx.sleep('7d')`, `ctx.waitForSignal(name, signal, { timeout })`) hold no worker slot.
+
+```ts
+@Workflow('pay-boleto', { timeout: '1d' })
+export class PayBoletoWorkflow implements WorkflowRunner<PayBoletoInput, void> {
+  constructor(private readonly accounts: AccountsGateway, private readonly boleto: BoletoGateway) {}
+
+  async run(input: PayBoletoInput, ctx: WorkflowContext): Promise<void> {
+    await ctx.step('block-balance', ({ idempotencyKey }) => this.unwrap(this.accounts.block(input, idempotencyKey)), {
+      compensate: () => this.accounts.release(input), // idempotent: keyed by the block it undoes
+    });
+
+    await ctx.step('pay', ({ idempotencyKey, signal }) => this.unwrap(this.boleto.pay(input, idempotencyKey, signal)));
+  }
+
+  private async unwrap(result: Promise<Result<void, BusinessError>>): Promise<void> {
+    const outcome = await result;
+
+    if (outcome.isErr) {
+      throw new NonRetryableStepError(outcome.error.type);
+    }
+  }
+}
+```
+
+Start it in the same transaction as the write that triggers it: `workflowClient.start(PayBoletoWorkflow, input, { id: payment.id, transaction: manager })`. A provider callback becomes `workflowClient.signal(...)`.
+
+The rules of this file map onto it:
+- **Business failure** (`Result.Err`) → `NonRetryableStepError`: no retry, compensations run.
+- **Infrastructure failure** (throw) → the step is retried. Its outcome is uncertain, so the step must be idempotent: pass `idempotencyKey` (`<instance id>:<step>`) to the provider, or consult the provider's state before acting. That replaces `UNCERTAIN` + reconciliation for in-flight runs; keep a reconciliation cron only for state the provider changes without telling us.
+- **Irreversible steps last**, compensations semantic and idempotent — unchanged.
+- Determinism: all I/O inside `ctx.step`; use `ctx.now()`/`ctx.uuid()`; renaming or reordering steps breaks running instances (`WorkflowNonDeterminismError`) — ship a `version: 2` class instead. Step results are JSON (a `Date` comes back as a string).
+- Alert on status `compensation_failed`.
+
+The hand-rolled version below stays for services on Nest ≤ 10.
 
 ## Reconciliation
 

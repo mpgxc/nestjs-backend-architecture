@@ -1,6 +1,6 @@
 ---
 name: "nestjs-backend-architecture"
-description: "Pragmatic architecture and code-style conventions for TypeScript/NestJS backend services in Brazilian fintech. Picks the lightest architecture level that fits (CRUD → domain rules → integration/events → distributed) and covers contexts/ layout, use-cases, CQS with query services, Result pattern with global interceptor/filter, abstract-class ports, DDD, outbox, SQS consumers, idempotency, cron workers, vendor ACL, circuit breaker, logging, REST/RFC 9457, transactions, testing and project bootstrap. Enforces braces on every block, fail-fast guard clauses, no else, no nested ifs, docstring-only comments. Trigger for any NestJS code writing, structuring, review or refactor task."
+description: "Pragmatic architecture and code-style conventions for TypeScript/NestJS backend services in Brazilian fintech. Picks the lightest architecture level that fits (CRUD → domain rules → integration/events → distributed) and covers contexts/ layout, use-cases, CQS with query services, Result pattern with global interceptor/filter, abstract-class ports, DDD, outbox, SQS consumers, idempotency, cron workers, vendor ACL, circuit breaker, logging, REST/RFC 9457, transactions, testing and project bootstrap, preferring NestJS 12 first-party packages (schedule+locks, outbox, idempotency, resilience, http-client, workflows, webhooks) over hand-rolled ones. Enforces braces on every block, fail-fast guard clauses, no else, no nested ifs, docstring-only comments. Trigger for any NestJS code writing, structuring, review or refactor task."
 ---
 
 # NestJS Backend Architecture
@@ -55,6 +55,34 @@ src/
 
 **Where does this file go?** Write action → `use-cases/`. Read → query service in `services/`. Business rule, value object or port → `domain/` (flat). Implementation of this context's port → `adapters/`. Shared concrete or operational job → `infrastructure/`. Cron or queue entry point → `workers/`. HTTP concern → context root, beside the controller.
 
+## NestJS 12: first-party before hand-rolled
+
+This skill decides **architecture** (levels, contexts, Result, ports). For **framework APIs** it defers to Nest's official skills (`nestjs`, `nestjs-feature`, `nestjs-data`, `nestjs-testing`, `nestjs-production`, `nestjs-auth`, plugin `nestjs@nestjs`): load the one for the topic, and fetch the docs chapter (`https://docs.nestjs.com/llms.txt` → `<page>.md`) when unsure. New packages are announced at `https://trilon.io/blog`; check it when this table looks stale. Since Nest 12 a first-party package exists for most of what older references here built by hand. Check the repo first (`npm ls @nestjs/core`): the packages below need Nest 11+ and Node 20.19+, ship **ESM only** (a CommonJS app loads them through `require(esm)`, so the Node floor is not optional), and target 12.
+
+| Need | Use | Instead of | Reference |
+|------|-----|-----------|-----------|
+| Cron on one replica, no overlap | `@nestjs/schedule` + `@nestjs/locks` (`@OnOneInstance({ key })`, `@WithoutOverlapping()`) | `SchedulerRegistry` + `new CronJob()`, `RUN_JOBS` flag, Redis `SET NX` | `workers.md` |
+| Lock around a critical section, leader election | `@nestjs/locks` (`withLock(key, fn, { wait })`, `@LeaderElection`, `LocksContext.fencingToken`) | advisory locks by hand | `workers.md` |
+| Transactional outbox | `@nestjs/outbox` (`outbox.add(tx, msgs)` + `notify()`, own `OutboxTransport` for SNS) | own `outbox` table + relay | `outbox.md` |
+| Consumer dedupe (SQS included) | `OutboxInbox.processInTransaction(tx, consumer, id, work)` | `processed_messages` + `contains`/`add` | `idempotency.md` |
+| `Idempotency-Key` on routes / Nest microservice handlers | `@nestjs/idempotency` (`@Idempotent({ required })`, own `IdempotencyStore`) | hand-built key table and interceptor | `idempotency.md` |
+| Vendor HTTP client | `@nestjs/http-client` (named clients, built-in retry for idempotent methods, typed errors) | `@nestjs/axios` + `firstValueFrom` | `integration.md` |
+| Timeout, retry, circuit breaker, bulkhead | `@nestjs/resilience` (presets; `ResilienceService.preset()` in clients, decorators only on entrypoints) | `cockatiel` / `opossum` | `resilience.md` |
+| Multi-step process with compensation, long waits, signals | `@nestjs/workflows` (`@Workflow`, `ctx.step(name, fn, { compensate })`, `ctx.waitForSignal`) | saga table + cron + state columns | `platform/saga.md` |
+| Sending webhooks to partners / verifying incoming ones | `@nestjs/webhooks` (`dispatch(tx, …)` on top of the outbox, Standard Webhooks signing; `@VerifyWebhook`, needs `rawBody: true`) | HMAC check and retry loop by hand | — |
+| Files (S3, local) | `@nestjs/storage` (`S3Disk`, `signedUrl`, `signedUpload`, `uploadToDisk` checks content type by bytes) | own S3 wrapper + multer config | — |
+| E-mail | `@nestjs/mail` (`Mailable<T>`, `SesTransport`/`SmtpTransport`; send from an `@OnOutboxMessage` handler with `retry: false`) | own SES wrapper | — |
+| End-user auth (sessions, JWT, API keys, MFA) and policies | `@nestjs/authentication` + `@nestjs/authorization` (global deny-by-default guards, `@Public()`, `@Can(Policy, 'ability')`) | Passport + hand guards | official `nestjs-auth` skill |
+| Request validation | `@Body({ schema })` + `StandardSchemaValidationPipe` (Zod 4); env: `ConfigModule` `validationSchema` takes any Standard Schema | custom Zod pipe | `bootstrap.md` |
+| Stable error codes in HTTP errors | `HttpException` option `errorCode` | code in the message string | `result-to-http.md` |
+| JSON logs | `ConsoleLogger({ json: true })`; extra object args become structured `params` | a logger wrapper per service | `logging.md` |
+
+The architecture rules still hold on top of them: the use-case stays transport-agnostic, the outbox is written in the aggregate's save transaction, the vendor client is the only place resilience policies live, Result stops at the edge. Every stateful package (locks, outbox, idempotency, workflows, webhooks, auth) refuses to start in production without a shared store: register the Postgres store on the service's own database and run its migrations in the deploy step. The write pattern is always the same: pass the transaction, call `notify()` after commit. Retry at one layer only: `@nestjs/http-client`, a resilience preset and an outbox/workflow step all retry by default.
+
+Existing services keep their working mechanism until a task touches it; don't migrate for its own sake. References still keep the hand-rolled version for Nest ≤ 10.
+
+Project conventions for Nest 12 apps: ESM (`"type": "module"`, relative imports end in `.js`), Vitest, never `import type` a class you inject, `app.enableShutdownHooks()` (locks, outbox and workflows hand off leases on `SIGTERM`).
+
 ## Reference files
 
 Read the file for the topic at hand — do not load them all.
@@ -77,18 +105,18 @@ Read the file for the topic at hand — do not load them all.
 - `references/design-patterns.md` — SOLID, DRY/KISS/YAGNI, rule of three, the GoF patterns that actually appear, when not to.
 
 **Level 2: integration and publishing**
-- `references/integration.md` — vendor client in `infrastructure/integrations/<vendor>/` + ACL adapter in the context, error translation, wiring.
-- `references/resilience.md` — timeout, retry, circuit breaker with `cockatiel`, what the domain sees.
-- `references/outbox.md` — dual write, drain in the repository, envelope, relay.
+- `references/integration.md` — `@nestjs/http-client` for new clients; vendor client in `infrastructure/integrations/<vendor>/` + ACL adapter in the context, error translation, wiring.
+- `references/resilience.md` — `@nestjs/resilience` presets inside the client; timeout, retry, circuit breaker with `cockatiel`, what the domain sees.
+- `references/outbox.md` — `@nestjs/outbox` with an SNS transport, then the hand-rolled version; dual write, drain in the repository, envelope, relay.
 - `references/messaging-pubsub.md` — SNS → SQS per consumer, event design, consumers, failure kinds, DLQ.
-- `references/idempotency.md` — two layers, the claim-before-process trap, API idempotency keys.
-- `references/workers.md` — cron and queue workers, multi-replica safety, batch processing.
+- `references/idempotency.md` — `OutboxInbox` in consumers and `@Idempotent` on routes; two layers, the claim-before-process trap, API idempotency keys.
+- `references/workers.md` — cron with `@nestjs/schedule` + `@nestjs/locks`, queue workers, multi-replica safety, batch processing.
 - `references/logging.md` — structured events, who logs what, Nest `Logger` + Pino, correlation id, PII redaction.
 - `references/bounded-contexts.md` — domain vs integration events, choosing events / replicas / sync calls, ACL.
 - `references/hexagonal.md` — driving vs driven, gateway vs adapter, service-to-service as the same pattern.
 
 **Level 3: platform (decided once, not per project)**
-- `references/platform/saga.md` — orchestrated saga with persisted state, uncertain steps, reconciliation, compensation rules.
+- `references/platform/saga.md` — `@nestjs/workflows` for new sagas; orchestrated saga with persisted state, uncertain steps, reconciliation, compensation rules.
 - `references/platform/read-models.md` — event-replicated shadows (ECST), guarded fallback, reference vs decision reads.
 - `references/platform/service-auth.md` — Client Credentials between services, JWT guard with `aud` and scopes.
 

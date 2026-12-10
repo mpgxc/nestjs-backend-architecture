@@ -1,6 +1,6 @@
 # External API Integration
 
-Contents: [Two-layer pattern](#two-layer-pattern) · [Layer 1: low-level client](#layer-1-low-level-client) · [Layer 2: adapter (ACL)](#layer-2-adapter-acl) · [Error translation](#error-translation) · [Configuration and wiring](#configuration-and-wiring) · [Testing](#testing) · [When to skip the ACL](#when-to-skip-the-acl)
+Contents: [Two-layer pattern](#two-layer-pattern) · [Layer 1: low-level client](#layer-1-low-level-client) · [With @nestjs/http-client](#with-nestjshttp-client-new-code) · [Layer 2: adapter (ACL)](#layer-2-adapter-acl) · [Error translation](#error-translation) · [Configuration and wiring](#configuration-and-wiring) · [Testing](#testing) · [When to skip the ACL](#when-to-skip-the-acl)
 
 ## Two-layer pattern
 
@@ -94,6 +94,62 @@ export class AcmeClient {
 - Every call goes through one private `request`, so the resilience policy (timeout → retry → circuit breaker) covers every endpoint at once — see `resilience.md`.
 - Never log the token, the `Authorization` header or the full request body. Redaction is configured in the logger (`logging.md`).
 
+### With @nestjs/http-client (new code)
+
+New clients use `@nestjs/http-client` (Nest 11+, Node 20.19+; fetch-based, Promise API, docs: `docs.nestjs.com/application/http-client`) instead of `@nestjs/axios`. The two layers don't change; the client gets shorter and the per-vendor HTTP module goes away:
+
+```ts
+// acme-integration.module.ts
+@Module({
+  imports: [
+    HttpClientModule.registerAsync({
+      name: 'acme',
+      interceptors: [AcmeAuthInterceptor], // classes go next to useFactory, never in its return
+      imports: [AcmeAuthModule], // what the interceptor class injects (AcmeAuthService)
+      inject: [ConfigService],
+      useFactory: (config: ConfigService<Env, true>) => ({
+        baseUrl: config.get('ACME_BASE_URL', { infer: true }),
+        timeout: '8s',
+      }),
+    }),
+  ],
+  providers: [AcmeClient],
+  exports: [AcmeClient],
+})
+export class AcmeIntegrationModule {}
+
+// acme.client.ts
+@Injectable()
+export class AcmeClient {
+  constructor(@InjectHttpClient('acme') private readonly http: HttpClient) {}
+
+  async createPixPayment(body: AcmePixPaymentRequest, idempotencyKey: string): Promise<AcmePixPaymentResponse> {
+    return this.call(() => this.http.post<AcmePixPaymentResponse>('/pix/v1/payment', { json: body, headers: { 'Idempotency-Key': idempotencyKey } }));
+  }
+
+  async consultPixPayment(clientCode: string): Promise<AcmePixStatusResponse> {
+    return this.call(() => this.http.get<AcmePixStatusResponse>('/pix/v1/payment/:clientCode', { params: { clientCode } }));
+  }
+
+  private async call<T>(send: () => Promise<HttpResponse<T>>): Promise<T> {
+    try {
+      const { data } = await send();
+
+      return data;
+    } catch (error) {
+      throw toAcmeApiError(error);
+    }
+  }
+}
+```
+
+- `toAcmeApiError` maps `HttpResponseError` (`status`, `body`) → `new AcmeApiError(status, body?.errorCode)`; `HttpTimeoutError` / `HttpNetworkError` → `new AcmeApiError(null, null)`.
+- **Retries are on by default** (3 attempts, GET/HEAD/OPTIONS/PUT/DELETE, on network errors, timeouts, 408/429/5xx, honoring `Retry-After`). POST is never retried unless opted in. Keep this retry **or** the `@nestjs/resilience` preset's, not both (`resilience.md`); the breaker still comes from the preset.
+- `params` fills `:name` path segments (encoded); `query` is the query string — the opposite of axios's `params`.
+- Auth goes in an `HttpClientInterceptor` (`intercept(request, next)`), which runs once per attempt, so a retry gets a fresh token. With a `baseUrl`, credentials are never sent to another origin.
+- Tests: `HttpClientModule.forRoot({ fetch: stub })` with a stub returning `Response.json(...)` — no HTTP mocking library.
+- Existing `@nestjs/axios` clients stay until a task touches them; both packages can coexist.
+
 ## Layer 2: adapter (ACL)
 
 Implements the port; translates both directions:
@@ -161,7 +217,7 @@ The port's docstring states this contract — business outcomes in `Result`, ava
 
 ## Configuration and wiring
 
-Each vendor gets its own HTTP module and token, because one global `HttpModule` cannot hold several base URLs and timeouts:
+With `@nestjs/http-client` this is a named client (above). With `@nestjs/axios` (existing code), each vendor gets its own HTTP module and token, because one global `HttpModule` cannot hold several base URLs and timeouts:
 
 ```ts
 export abstract class AcmeHttpService extends HttpService {}

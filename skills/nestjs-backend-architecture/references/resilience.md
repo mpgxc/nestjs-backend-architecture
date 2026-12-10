@@ -1,12 +1,57 @@
 # Resilience: Timeout, Retry, Circuit Breaker
 
-Contents: [The failure that spreads](#the-failure-that-spreads) · [Timeout](#timeout) · [Retry](#retry) · [Circuit breaker](#circuit-breaker) · [Composing the policies](#composing-the-policies) · [What the domain sees](#what-the-domain-sees) · [Pitfalls](#pitfalls)
+Contents: [The failure that spreads](#the-failure-that-spreads) · [With @nestjs/resilience](#with-nestjsresilience) · [Timeout](#timeout) · [Retry](#retry) · [Circuit breaker](#circuit-breaker) · [Composing the policies](#composing-the-policies) · [What the domain sees](#what-the-domain-sees) · [Pitfalls](#pitfalls)
 
 ## The failure that spreads
 
 A slow dependency is worse than a dead one. If Acme answers every call only at the timeout, each request holds a connection and memory for the full timeout waiting for an error that was certain. The pool drains, internal queues swell, and the whole service slows down — including flows that have nothing to do with Acme. Retrying alone makes it worse: every retry is one more stuck call.
 
 Three policies, always together, at the **client** layer (`infrastructure/integrations/<vendor>/`), never in the adapter or the use-case:
+
+## With @nestjs/resilience
+
+On Nest 11+ new code uses `@nestjs/resilience` instead of `cockatiel`/`opossum` (docs: `docs.nestjs.com/reliability/resilience`). The rules in this file don't change; only the mechanism does.
+
+One **preset per dependency**, registered once. A preset's breaker and bulkhead are shared under its name by everything that uses it, which gives "one breaker per dependency" for free:
+
+```ts
+ResilienceModule.forRoot({
+  presets: {
+    acme: {
+      timeout: '8s',
+      retry: { attempts: 2, backoff: { delay: '200ms', maxDelay: '2s' } },
+      circuitBreaker: { failureRateThreshold: 50, minimumCalls: 5, openDuration: '30s' },
+    },
+  },
+})
+```
+
+**Inside the vendor client** (where the policy lives in this architecture) use the policy object. Decorators placed on services are ignored with a startup warning; they work on entrypoints only:
+
+```ts
+@Injectable()
+export class AcmeClient {
+  private readonly policy: ResiliencePolicy;
+
+  constructor(resilience: ResilienceService, private readonly http: HttpClient) {
+    this.policy = resilience.preset('acme');
+  }
+
+  private request<T>(call: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    return this.policy.execute(({ signal }) => call(signal), { source: 'acme' });
+  }
+}
+```
+
+Pass `signal` to the HTTP call so a timed-out attempt actually stops.
+
+- **Retry at one layer only.** `@nestjs/http-client` already retries idempotent methods (3 attempts by default). Either turn that off for the client (`retry: false`) and let the preset retry, or keep the client's retry and leave `retry` out of the preset. Never both: attempts multiply.
+- What counts as a failure: by default every error except client errors (anything with a 4xx `status`/`statusCode`), with 408 and 429 counted as failures — already what [Circuit breaker](#circuit-breaker) asks. Give `AcmeApiError` a `status` and it works; otherwise pass `recordIf(error)` to the breaker and `retryIf(error, attempt)` to the retry using `isAvailabilityFault()`.
+- On **controllers**, `@Resilience('acme')`, `@Timeout`, `@Bulkhead` are fine for protecting our own endpoint (e.g. a bulkhead on an expensive report). Timeouts return `504 TIMEOUT`, an open circuit `503 CIRCUIT_OPEN` with `Retry-After`.
+- Alert on `ResilienceEvents` `circuit-open` instead of hand-wiring `onBreak`.
+- State is per process, same as before.
+
+The sections below are the reasoning and the hand-rolled `cockatiel` version for services on Nest ≤ 10.
 
 ## Timeout
 

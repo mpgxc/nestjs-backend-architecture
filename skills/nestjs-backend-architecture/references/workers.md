@@ -27,7 +27,38 @@ Operational jobs that are not business (outbox relay, cleanup of published outbo
 
 ## Cron worker
 
-`ScheduleModule.forRoot()` once in `AppModule` (from `@nestjs/schedule`). The worker is a normal provider, constructor-injected with the use-case; it only declares the schedule and builds the `Input` from configuration.
+NestJS 12 covers scheduling with first-party decorators: `@nestjs/schedule` fires the job, `@nestjs/locks` keeps it on one replica. Don't hand-roll either: no `SchedulerRegistry` + `new CronJob()` registrar, no `setInterval`, no `RUN_JOBS=true` replica, no Redis `SET NX` at the top of the job.
+
+### Wiring, once per app
+
+```ts
+/**
+ * `SCHEDULER_ENABLED=false` agenda nada (e2e chamam o `run()` de cada job à mão).
+ * Rodada perdida não é reposta: cada job processa tudo o que está vencido.
+ */
+@Module({
+  imports: [
+    ScheduleModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService<Environment, true>) => {
+        const enabled = config.get('SCHEDULER_ENABLED', { infer: true });
+
+        return { cronJobs: enabled, intervals: enabled, timeouts: enabled };
+      },
+    }),
+    LocksModule.forRoot(),
+  ],
+  providers: [TypeOrmLockStore],
+})
+export class SchedulingModule {}
+```
+
+- `ScheduleModule` is registered **once** (`infrastructure/scheduling/`). Every extra import schedules every job again.
+- The on/off switch comes from validated config through `forRootAsync`, not from `process.env` read in the decorator: a `@Cron(process.env.X)` is evaluated at import, before `ConfigModule` (or Secrets Manager) has loaded anything. That timing problem is the only reason to reach for `SchedulerRegistry`; `forRootAsync` removes it.
+- `LocksModule` needs a shared store: a provider implementing `LockStore` on the service's own Postgres (one `locks` table + a sequence for fencing tokens; the Drizzle and TypeORM versions are in the docs, `https://docs.nestjs.com/reliability/locks.md`). Run the package's contract suite (`@nestjs/locks/testing`, `concurrent: true`) against it in CI. With `NODE_ENV=production` and no store, the app refuses to start; never set `allowInMemoryStorage` on a service with more than one replica.
+- `app.enableShutdownHooks()` in `main.ts`, so a deploy hands the leases over at once instead of waiting `ttl`.
+
+### The worker
 
 ```ts
 const RECONCILE_BATCH_SIZE = 100;
@@ -36,16 +67,28 @@ const RECONCILE_BATCH_SIZE = 100;
 export class ReconcileRechargesCron {
   constructor(private readonly reconcileRecharges: ReconcileRechargesUseCase) {}
 
-  @Cron(CronExpression.EVERY_MINUTE, { name: 'reconcile-recharges' })
+  @Cron(CronExpression.EVERY_MINUTE, { name: 'reconcile-recharges', timeZone: 'America/Sao_Paulo' })
+  @OnOneInstance({ key: 'recharges:reconcile' })
+  @WithoutOverlapping()
   async run(): Promise<void> {
     await this.reconcileRecharges.execute({ batchSize: RECONCILE_BATCH_SIZE });
   }
 }
 ```
 
-- No `try/catch` in the worker. Infrastructure failures propagate so the scheduler and observability register the run as failed.
-- With several ECS replicas, every replica runs the cron. The use-case must make that safe: the repository's `claimPending` takes a lease atomically — `UPDATE recharges SET lease_until = now() + interval '2 minutes' WHERE id IN (SELECT id ... WHERE lease_until < now() FOR UPDATE SKIP LOCKED LIMIT $1) RETURNING *` — so the claim survives after the short transaction ends. Each item is also guarded by a conditional transition. Alternatively run schedules from a single scheduled task (EventBridge → ECS task or Lambda) instead of in-process `@Cron`.
-- Never let two runs overlap on the same item: the claim above handles it.
+- **`@OnOneInstance({ key })`** on every job: with N ECS tasks, `@Cron` fires N times. The first replica to fire takes a lease and keeps it while alive; the others skip the tick. If it dies, another takes over after `ttl` (30 s). Always set `key` explicitly: the default is `ClassName.methodName`, so a rename during a rolling deploy runs the job twice.
+- **`@WithoutOverlapping()`** when a run can outlast its interval: ticks during a run are skipped on every replica. `waitForCompletion: true` on `@Cron` does the same only inside one process, so it is not enough with more than one replica.
+- **`timeZone: 'America/Sao_Paulo'`** for any job tied to the business day (D+1, cut-off, end-of-day). Containers run in UTC.
+- **Missed ticks are not caught up.** The use-case processes everything due (`WHERE status = 'pending' AND due_at <= now()`), never "yesterday's" rows.
+- **Long runs listen to the lease.** Pass `LocksContext.signal` to outbound calls; a write that must not come from a stale holder carries `LocksContext.fencingToken` in its `WHERE` (`UPDATE ... SET ..., fencing_token = $1 WHERE id = $2 AND fencing_token < $1`).
+- No `try/catch` in the worker. `@nestjs/schedule` already wraps the method and logs what it throws; infrastructure failures propagate so the run shows as failed. Correlation id per run comes from the logging context (CLS / `AsyncLocalStorage`), not from code in each worker.
+- Alert on `lock-lost` (`LocksEvents.events$` or the `nestjs:locks:lock-lost` diagnostics channel): renewals failed for longer than `ttl` and another replica may be running the same job.
+
+### Items inside the batch
+
+`@OnOneInstance` decides **which replica** runs the job. Claiming the **items** is still the use-case's job, because a manual trigger (an admin endpoint calling the same use-case) or a consumer can touch the same rows: the repository's `claimPending` takes a lease atomically — `UPDATE recharges SET lease_until = now() + interval '2 minutes' WHERE id IN (SELECT id ... WHERE lease_until < now() FOR UPDATE SKIP LOCKED LIMIT $1) RETURNING *` — and each item is guarded by a conditional transition. An admin endpoint that runs a job by hand uses `Locks.withLock('<key>', fn)` with the job's key, so it never runs beside the scheduled tick.
+
+A schedule that must survive a missing app (nightly batch while the service is scaled to zero) runs outside the process instead: EventBridge Scheduler → ECS task or Lambda.
 
 ## Batch use-case
 
@@ -122,5 +165,6 @@ At an HTTP edge, `Result` maps to a status code. At a worker edge nobody is wait
 - Workers are thin: schedule or message in, `Input` out, call the use-case.
 - Business workers in `contexts/<ctx>/workers/`; operational jobs in `infrastructure/`.
 - `<action>.cron.ts` / `<event>.consumer.ts`.
-- Safe under multiple replicas: claim with `SKIP LOCKED` or conditional transitions.
+- Every cron: `@Cron({ name, timeZone })` + `@OnOneInstance({ key })`, plus `@WithoutOverlapping()` when a run can outlast its interval. One `ScheduleModule.forRootAsync` + `LocksModule` with a Postgres store per app.
+- Items still claimed with `SKIP LOCKED` or conditional transitions.
 - Batch loops delegate the body to a private method; per-item business failures never abort the batch.
