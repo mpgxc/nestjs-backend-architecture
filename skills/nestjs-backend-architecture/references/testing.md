@@ -8,6 +8,7 @@ Contents: [What to test where](#what-to-test-where) · [Domain tests](#domain-te
 |-------|-----------|-------------------|-------|
 | Value objects, entities, domain services | Unit | None — `new` and call | `domain/*.spec.ts` |
 | Use-cases (commands) | Unit with fakes | None — hand-written port fakes | `use-cases/*.use-case.spec.ts` |
+| Domain services with ports | Unit with fakes | None — hand-written port fakes, one `describe` per public method | `services/*.service.spec.ts` |
 | Repository adapters, query services, migrations | Integration | Postgres in a container | `test/integration/` |
 | Vendor adapters (ACL) | Unit | Client mocked | `adapters/*.spec.ts` |
 | Critical HTTP flows | E2E | App + Postgres, vendors faked at the port | `test/e2e/` |
@@ -23,7 +24,7 @@ describe('Payment.refund', () => {
   it('rejeita estorno de pagamento pendente', () => {
     const payment = PaymentBuilder.pending().build();
 
-    const result = payment.refund();
+    const result = payment.refund(new Date());
 
     expect(result.isErr).toBe(true);
 

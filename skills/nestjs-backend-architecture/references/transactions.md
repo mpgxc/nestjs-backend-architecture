@@ -54,7 +54,7 @@ async execute(input: PostLedgerEntryInput): Promise<Result<void, BusinessError>>
   const balance = await this.balances.findByAccountId(input.accountId);
 
   if (!balance) {
-    return Result.Err({ type: 'BALANCE_NOT_FOUND', message: 'saldo da conta inexistente' });
+    return Result.Err(AccountError.balanceNotFound());
   }
 
   const credited = balance.credit(amount.value);

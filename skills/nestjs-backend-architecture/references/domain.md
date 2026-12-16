@@ -1,6 +1,6 @@
 # Domain: Entities, Value Objects, Domain Services
 
-Contents: [Purity](#purity) · [Match the model to the problem](#match-the-model-to-the-problem) · [Value objects](#value-objects) · [Entity](#entity) · [Recording events](#recording-events) · [Transitions: tell, don't ask](#transitions-tell-dont-ask) · [First-class collections](#first-class-collections) · [Domain services](#domain-services) · [Entity vs domain service](#entity-vs-domain-service)
+Contents: [Purity](#purity) · [Match the model to the problem](#match-the-model-to-the-problem) · [Value objects](#value-objects) · [Entity](#entity) (base class, anatomy, immutable aggregates, `type` vs `interface`) · [Recording events](#recording-events) · [Transitions: tell, don't ask](#transitions-tell-dont-ask) · [First-class collections](#first-class-collections) · [Domain services](#domain-services) · [Entity vs domain service](#entity-vs-domain-service)
 
 All files below live flat in `contexts/<ctx>/domain/`.
 
@@ -49,14 +49,18 @@ export class Money {
 
   static fromCents(cents: number): Result<Money, BusinessError> {
     if (!Number.isInteger(cents)) {
-      return Result.Err({ type: 'INVALID_AMOUNT', message: 'valor deve ser inteiro em centavos' });
+      return Result.Err(PaymentError.invalidAmount('valor deve ser inteiro em centavos'));
     }
 
     if (cents < 0) {
-      return Result.Err({ type: 'INVALID_AMOUNT', message: 'valor não pode ser negativo' });
+      return Result.Err(PaymentError.invalidAmount('valor não pode ser negativo'));
     }
 
     return Result.Ok(new Money(cents));
+  }
+
+  static restore(cents: number): Money {
+    return new Money(cents);
   }
 
   static zero(): Money {
@@ -92,74 +96,204 @@ export class Money {
 - Money is always **integer cents**. Floats are never acceptable for currency. Conversion to a vendor's decimal format happens in the adapter.
 - `Money` itself accepts zero; "a payment must be positive" is a rule of `Payment`, not of money in general.
 - `add` and `percentage` (with a non-negative rate) cannot break the invariant, so they return `Money`, not `Result`. Rounding happens once, inside the value object. Only operations that can break an invariant return `Result`.
+- `restore` rebuilds from persistence without validating — only the mapper calls it.
 - `Cpf`, `Cnpj`, `PixKey`, `Barcode`, `PhoneNumber` follow the same shape. Validate once at the edge of the domain; trust them everywhere after.
 - No value object without a rule. A wrapper that only holds a string adds a file and an indirection and protects nothing.
 
 ## Entity
 
-An entity has identity and protects its invariants: private constructor, a factory that validates, a `restore` that rebuilds from persistence without re-validating.
+An entity has identity and protects its invariants. Every entity follows the same small shape, on top of one base class in `commons/domain/entity.ts`.
+
+### Base class
 
 ```ts
-export type PaymentStatus = 'PENDING' | 'SETTLED' | 'REFUNDED';
-
-export type CreatePaymentProps = {
-  accountId: string;
-  amount: Money;
-  pixKey: PixKey;
+export type EntityProps = {
+  createdAt: Date;
+  updatedAt: Date;
 };
 
-export class Payment {
-  private constructor(
+export abstract class Entity<P extends EntityProps> {
+  protected constructor(
     readonly id: string,
-    readonly accountId: string,
-    readonly amount: Money,
-    readonly pixKey: PixKey,
-    private status: PaymentStatus,
+    protected readonly props: P,
   ) {}
 
-  static create(props: CreatePaymentProps): Result<Payment, BusinessError> {
-    if (props.amount.isZero()) {
-      return Result.Err({ type: 'INVALID_AMOUNT', message: 'pagamento deve ter valor positivo' });
-    }
-
-    return Result.Ok(new Payment(randomUUID(), props.accountId, props.amount, props.pixKey, 'PENDING'));
+  get createdAt(): Date {
+    return this.props.createdAt;
   }
 
-  static restore(snapshot: PaymentSnapshot): Payment {
-    return new Payment(snapshot.id, snapshot.accountId, snapshot.amount, snapshot.pixKey, snapshot.status);
+  get updatedAt(): Date {
+    return this.props.updatedAt;
   }
 
-  currentStatus(): PaymentStatus {
-    return this.status;
+  protected touch(now: Date): void {
+    this.props.updatedAt = now;
   }
 }
 ```
 
-Rules:
+- `id` is always a `string`, never `string | null`: every entity is born with an id, so no subclass needs `override get id()` or `this._id!`.
+- State lives in one `props` object; the subclass exposes only what is read outside.
+- `touch(now)` receives the clock, so transitions stay deterministic in tests.
+
+### Anatomy
+
+```ts
+export const PaymentStatus = {
+  PENDING: 'PENDING',
+  SETTLED: 'SETTLED',
+  REFUNDED: 'REFUNDED',
+} as const;
+
+export type PaymentStatus = (typeof PaymentStatus)[keyof typeof PaymentStatus];
+
+export type PaymentProps = {
+  accountId: string;
+  amount: Money;
+  pixKey: PixKey;
+  status: PaymentStatus;
+  settledAt?: Date;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+type CreatePayment = Omit<PaymentProps, 'status' | 'settledAt' | 'updatedAt'>;
+
+export class Payment extends Entity<PaymentProps> {
+  private constructor(id: string, props: PaymentProps) {
+    super(id, props);
+  }
+
+  static create(id: string, input: CreatePayment): Result<Payment, BusinessError> {
+    if (input.amount.isZero()) {
+      return Result.Err(PaymentError.invalidAmount('pagamento deve ter valor positivo'));
+    }
+
+    return Result.Ok(
+      new Payment(id, {
+        ...input,
+        status: PaymentStatus.PENDING,
+        updatedAt: input.createdAt,
+      }),
+    );
+  }
+
+  static restore(id: string, props: PaymentProps): Payment {
+    return new Payment(id, props);
+  }
+
+  get accountId(): string {
+    return this.props.accountId;
+  }
+
+  get amount(): Money {
+    return this.props.amount;
+  }
+
+  get status(): PaymentStatus {
+    return this.props.status;
+  }
+}
+```
+
+The pieces and why each one exists:
+
+| Piece | Rule |
+|---|---|
+| `PaymentProps` | A `type` with the full internal state, including `createdAt`/`updatedAt`. Exported because the mapper builds it for `restore`. |
+| Private constructor | Nobody does `new Payment(...)` outside the class. The only ways in are `create` and `restore`. |
+| `CreatePayment` | Derived from the props with `Omit` — what the caller informs. Never a hand-written copy of the props. Not exported unless the use-case needs to name it. |
+| `create(id, input)` | Validates and **decides** the derived state (`status`, `updatedAt`). The caller never passes `status`. `id` and `createdAt` come from outside (use-case), so the domain has no `randomUUID()` and no `new Date()`. |
+| `restore(id, props)` | Rebuilds from persistence: no validation, no recomputing, no events. It receives domain props — converting columns to value objects is the mapper's job. |
+| Getters | Only for what is read outside the entity. No getter for every field "just in case". |
+| Status and every other closed set | `const` object + derived union type, not TS `enum`, used by name (`PaymentStatus.SETTLED`), never as a loose literal. Discriminated unions reference members through an alias (`{ outcome: Outcome['HELD'] }`). Zod reuses the object (`z.enum(PaymentStatus)`). Add an `isX` type guard only when an edge needs to validate raw input. See `code-style.md`. |
+
+Use-case and mapper:
+
+```ts
+const now = new Date();
+const created = Payment.create(randomUUID(), {
+  accountId: input.accountId,
+  amount: amount.value,
+  pixKey: pixKey.value,
+  createdAt: now,
+});
+
+if (created.isErr) {
+  return created;
+}
+
+await this.payments.save(created.value);
+```
+
+```ts
+export class PaymentMapper {
+  static toDomain(row: PaymentModel): Payment {
+    return Payment.restore(row.id, {
+      accountId: row.accountId,
+      amount: Money.restore(row.amountCents),
+      pixKey: PixKey.restore(row.pixKey),
+      status: row.status,
+      settledAt: row.settledAt ?? undefined,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    });
+  }
+}
+```
+
+Value objects that get rebuilt from persistence expose a `restore` next to their validating factory: `fromCents` validates, `restore` trusts.
+
+### Immutable aggregates
+
+Some aggregates never change after creation — a log of intent, a ledger entry, a delivery record. Same shape, minus the transitions:
+
+- No transition methods and no `touch()`.
+- Derived state is computed by a `private static` function called inside `create` and never accepted from the caller.
+- `restore` keeps whatever was persisted; it does not recompute.
+
+```ts
+static create(id: string, input: CreateNotification): Notification {
+  return new Notification(id, {
+    ...input,
+    status: Notification.statusOf(input.outcomes),
+    updatedAt: input.createdAt,
+  });
+}
+
+private static statusOf(outcomes: readonly RecipientOutcome[]): NotificationStatus {
+  const failed = outcomes.some((o) => o.status === RecipientStatus.FAILED);
+  const sent = outcomes.some((o) => o.status === RecipientStatus.SENT);
+
+  if (failed && sent) {
+    return NotificationStatus.PARTIALLY_FAILED;
+  }
+
+  if (failed) {
+    return NotificationStatus.FAILED;
+  }
+
+  return NotificationStatus.COMPLETED;
+}
+```
+
+Children without identity (`RecipientOutcome`) are a `type` with `readonly` fields, exposed as `readonly T[]` — immutability by type, not by convention.
+
+### `type`, not `interface`
+
+Every data shape in the domain is a `type`: props, create inputs, children without identity, snapshots, event payloads. `interface` is reserved for its own reasons (declaration merging, augmenting a library type) — never as the default for a data shape. Ports stay `abstract class` (`repositories.md`).
+
+### Aggregate rules
+
 - **One transaction, one aggregate.** Needing to change two atomically usually means the boundary is wrong; when it is not, use a unit of work (`transactions.md`); across services, a saga.
 - **Reference other aggregates by id**, never by object.
 - **Keep them small.** Fields that are only read for screens belong to the query service, not the entity.
 
 ## Recording events
 
-Only when the context **publishes** integration events (level 2+). Until then, entities do not extend anything and repositories do not touch an outbox.
+Only when the context **publishes** integration events (level 2+). Until then, entities extend only `Entity` and repositories do not touch an outbox.
 
 When it does, the entity extends the project's own small `AggregateRoot` in `commons/` (not `@nestjs/cqrs`, so the domain stays free of framework imports) and records events in its factory and transitions:
-
-```ts
-export class Payment extends AggregateRoot {
-  static create(props: CreatePaymentProps): Result<Payment, BusinessError> {
-    if (props.amount.isZero()) {
-      return Result.Err({ type: 'INVALID_AMOUNT', message: 'pagamento deve ter valor positivo' });
-    }
-
-    const payment = new Payment(randomUUID(), props.accountId, props.amount, props.pixKey, 'PENDING');
-    payment.record({ type: 'payment.created', payload: { paymentId: payment.id, amountCents: props.amount.toCents() } });
-
-    return Result.Ok(payment);
-  }
-}
-```
 
 ```ts
 export type DomainEvent = {
@@ -167,7 +301,7 @@ export type DomainEvent = {
   payload: Record<string, unknown>;
 };
 
-export abstract class AggregateRoot {
+export abstract class AggregateRoot<P extends EntityProps> extends Entity<P> {
   private events: DomainEvent[] = [];
 
   protected record(event: DomainEvent): void {
@@ -183,6 +317,21 @@ export abstract class AggregateRoot {
 }
 ```
 
+```ts
+export class Payment extends AggregateRoot<PaymentProps> {
+  static create(id: string, input: CreatePayment): Result<Payment, BusinessError> {
+    if (input.amount.isZero()) {
+      return Result.Err(PaymentError.invalidAmount('pagamento deve ter valor positivo'));
+    }
+
+    const payment = new Payment(id, { ...input, status: PaymentStatus.PENDING, updatedAt: input.createdAt });
+    payment.record({ type: 'payment.created', payload: { paymentId: id, amountCents: input.amount.toCents() } });
+
+    return Result.Ok(payment);
+  }
+}
+```
+
 - **Events are recorded, not published.** The repository drains `pullEvents()` into the outbox in the same transaction. See `outbox.md`.
 - `restore` never re-records events.
 
@@ -191,18 +340,19 @@ export abstract class AggregateRoot {
 Every state change is a method on the entity that checks its own precondition. The use-case tells; it never reads the status and decides.
 
 ```ts
-refund(): Result<void, BusinessError> {
-  if (this.status !== 'SETTLED') {
-    return Result.Err({ type: 'INVALID_TRANSITION', message: 'só pagamentos liquidados podem ser estornados' });
+refund(now: Date): Result<void, BusinessError> {
+  if (this.props.status !== PaymentStatus.SETTLED) {
+    return Result.Err(PaymentError.notSettled());
   }
 
-  this.status = 'REFUNDED';
+  this.props.status = PaymentStatus.REFUNDED;
+  this.touch(now);
 
   return Result.Ok();
 }
 ```
 
-The transition mutates the entity and returns `Result<void, ...>`. The use-case then saves the same instance. In a context that publishes events, the transition also calls `this.record(...)` right after changing the state.
+The transition mutates `props`, calls `touch(now)` and returns `Result<void, ...>`. The use-case then saves the same instance. In a context that publishes events, the transition also calls `this.record(...)` right after changing the state.
 
 ## First-class collections
 
@@ -214,7 +364,7 @@ export class Installments {
 
   static create(items: Installment[], total: Money): Result<Installments, BusinessError> {
     if (items.length === 0) {
-      return Result.Err({ type: 'INVALID_INSTALLMENTS', message: 'informe ao menos uma parcela' });
+      return Result.Err(PaymentError.invalidInstallments('informe ao menos uma parcela'));
     }
 
     let sum = Money.zero();
@@ -224,7 +374,7 @@ export class Installments {
     }
 
     if (!sum.equals(total)) {
-      return Result.Err({ type: 'INVALID_INSTALLMENTS', message: 'soma das parcelas difere do total' });
+      return Result.Err(PaymentError.invalidInstallments('soma das parcelas difere do total'));
     }
 
     return Result.Ok(new Installments(items));
@@ -240,7 +390,7 @@ A plain list with no rule stays a plain array — do not wrap for symmetry. Same
 
 ## Domain services
 
-Stateless. For a rule that spans two or more aggregates, or needs data the entity does not hold. Pure — receives what it needs as arguments, does no I/O.
+Stateless. For a rule that spans two or more aggregates, needs data the entity does not hold, or is a business step several use-cases share. What makes it a domain service is applying the business rule, not where it lives or whether it has dependencies: a pure one (below) can sit in `domain/`; one that needs ports to apply the rule (`RechargeSettlement`: check the transition, debit, escalate when the hold is gone) is `@Injectable`, receives the ports by DI and lives in `services/`.
 
 ```ts
 export class PaymentLimitService {
@@ -248,7 +398,7 @@ export class PaymentLimitService {
     const projected = todayTotal.add(payment.amount);
 
     if (projected.isGreaterThan(dailyLimit)) {
-      return Result.Err({ type: 'INSUFFICIENT_LIMIT', message: 'excede o limite diário da conta' });
+      return Result.Err(PaymentError.dailyLimitExceeded());
     }
 
     return Result.Ok();
@@ -256,12 +406,13 @@ export class PaymentLimitService {
 }
 ```
 
-The use-case fetches `todayTotal` through a port and passes it in. If the domain service starts needing a repository, the I/O belongs to the use-case, not the service.
+Here the use-case fetches `todayTotal` through a port and passes it in, so the service stays pure. When the rule itself needs ports, inject them into the service instead of spreading the step across use-cases.
 
 ## Entity vs domain service
 
 - Rule uses only **one** aggregate's state → method on the entity (`Payment.create`, `payment.refund()`).
 - Rule spans **two or more** aggregates, or needs external data (daily limit, another account's balance) → domain service.
 - A retry threshold, an eligibility decision, a fee calculation: still domain — entity method or domain service, never inline in the use-case.
+- A business step several use-cases share (debit and complete, release and cancel, escalate) → domain service with one public method per step, injected by the use-cases. Never a use-case injected by another use-case. N public methods do not break SRP: the service applies the rules of one concept, it does not orchestrate a journey.
 
 Never put the rule in the use-case. If the use-case grows `if`s about *what is allowed*, the logic escaped the domain.

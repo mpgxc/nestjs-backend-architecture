@@ -6,7 +6,7 @@ Contents: [Zero trust inside](#zero-trust-inside) · [Pieces and where they live
 
 A private network is a layer, not the security. Every service validates every request it receives, as if it were exposed to the internet. Two identities travel separately:
 
-- **Machine identity** — which service is calling (`cards-service` calling `accounts-service`). OAuth2 **Client Credentials**, optionally mTLS on top.
+- **Machine identity** — which service is calling (`ms-cards` calling `ms-accounts`). OAuth2 **Client Credentials**, optionally mTLS on top.
 - **User identity** — on whose behalf. Terminated at the edge (`api-gateway` / API Gateway) and propagated inward deliberately (see below).
 
 Every service that calls is an OAuth client; every service that is called validates. A service in the middle plays both roles.
@@ -29,10 +29,10 @@ Non-negotiable even with private networking: HTTPS always, short-lived tokens (~
 The token provider lives in `infrastructure/auth/`; the adapter that calls the other service uses it.
 
 ```ts
-const REFRESH_MARGIN_MS = 60_000;
-
 @Injectable()
 export class ServiceTokenProvider {
+  private static readonly REFRESH_MARGIN_MS = 60_000;
+
   private cached: { token: string; expiresAt: number } | null = null;
 
   constructor(
@@ -41,7 +41,7 @@ export class ServiceTokenProvider {
   ) {}
 
   async getToken(audienceScope: string): Promise<string> {
-    if (this.cached && this.cached.expiresAt - Date.now() > REFRESH_MARGIN_MS) {
+    if (this.cached && this.cached.expiresAt - Date.now() > ServiceTokenProvider.REFRESH_MARGIN_MS) {
       return this.cached.token;
     }
 
@@ -78,7 +78,7 @@ export class ServiceJwtStrategy extends PassportStrategy(Strategy, 'service-jwt'
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       secretOrKeyProvider: passportJwtSecret({ jwksUri: config.getOrThrow<string>('AUTH_JWKS_URI'), cache: true, rateLimit: true }),
       issuer: config.getOrThrow<string>('AUTH_ISSUER'),
-      audience: 'accounts-service',
+      audience: 'ms-accounts',
       algorithms: ['RS256'],
     });
   }
@@ -93,7 +93,7 @@ export class ServiceJwtStrategy extends PassportStrategy(Strategy, 'service-jwt'
 @UseGuards(ServiceJwtGuard, ScopesGuard)
 @RequireScopes('accounts:read')
 @Get(':id')
-findOne(@Param('id', ParseUUIDPipe) id: string): Promise<AccountResponse> {
+findOne(@Param('id', ParseUUIDPipe) id: string) {
   return this.accountsQuery.findById(id);
 }
 ```

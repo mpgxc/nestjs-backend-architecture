@@ -43,62 +43,50 @@ Level comes from `LOG_LEVEL` per environment. A good logger checks the level bef
 
 ## The logger port
 
-Do not invent a new logging abstraction. NestJS already has one: the `LoggerService` interface implemented by the adapter, and the `Logger` class code depends on.
+Do not invent a new logging abstraction. NestJS already has one: `ConsoleLogger` with `json: true` writes structured lines, and `LoggerService` is the seam to swap the backend. The service adds one global class, `AppLogger`, in `infrastructure/logger/`: it redacts PII from the fields, stamps the `correlationId` from CLS and offers `forContext` to scope a copy per class.
 
 ```ts
-@Injectable()
-export class PinoLoggerAdapter implements LoggerService {
-  constructor(
-    private readonly pino: PinoLogger,
-    private readonly cls: ClsService,
-  ) {}
-
-  log(message: unknown, context?: string): void {
-    this.pino.info(this.enrich(message, context));
+/** Log em JSON com PII mascarada e o `correlationId` do CLS da requisição. */
+export class AppLogger extends ConsoleLogger {
+  forContext(context: string): AppLogger {
+    return new (this.constructor as typeof AppLogger)(context, this.options);
   }
 
-  warn(message: unknown, context?: string): void {
-    this.pino.warn(this.enrich(message, context));
-  }
+  protected override getJsonLogObject(message: unknown, options: JsonLogOptions): ReturnType<ConsoleLogger['getJsonLogObject']> {
+    const record = super.getJsonLogObject(message, { ...options, params: options.params && Redactor.meta(options.params) });
+    const correlationId = ClsServiceManager.getClsService().getId();
 
-  error(message: unknown, context?: string): void {
-    this.pino.error(this.enrich(message, context));
-  }
+    if (correlationId) {
+      record.correlationId = correlationId;
+    }
 
-  debug(message: unknown, context?: string): void {
-    this.pino.debug(this.enrich(message, context));
-  }
-
-  verbose(message: unknown, context?: string): void {
-    this.pino.trace(this.enrich(message, context));
-  }
-
-  fatal(message: unknown, context?: string): void {
-    this.pino.fatal(this.enrich(message, context));
-  }
-
-  private enrich(message: unknown, context?: string): Record<string, unknown> {
-    const fields = typeof message === 'object' && message !== null ? message : { message };
-
-    return { ...fields, context, correlationId: this.cls.getId() };
+    return record;
   }
 }
 ```
 
 ```ts
-const app = await NestFactory.create(AppModule, { bufferLogs: true });
-app.useLogger(app.get(PinoLoggerAdapter));
+const app = await NestFactory.create(AppModule, { logger: new AppLogger({ json: true }) });
 ```
 
-The global infrastructure module provides Nest's `Logger` class (`providers: [Logger], exports: [Logger]`, `@Global()`). Classes inject it and log inline, passing their own name as context:
+The global infrastructure module provides `AppLogger` (`@Global()`, exported). Every class injects it as a **parameter property** and scopes it to itself in the constructor body. There is no separate `private readonly logger` field declaration, and no call passes the context again:
 
 ```ts
-constructor(private readonly logger: Logger) {}
+@Injectable()
+export class CancelRechargeUseCase {
+  constructor(
+    private readonly recharges: RechargeRepository,
+    private readonly coreBanking: CoreBankingGateway,
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(CancelRechargeUseCase.name);
+  }
+}
 
-this.logger.log({ message: 'confirm-recharge.finished', rechargeId: recharge.id }, ConfirmRechargeUseCase.name);
+this.logger.log({ message: 'cancel-recharge.started', rechargeId: input.recharge.id });
 ```
 
-Swapping Pino for another backend is a new `implements LoggerService` class and one `useLogger` line. Tests pass `new Logger()` or a silent fake.
+Swapping the backend (Pino, for instance) is a new `implements LoggerService` class that keeps `forContext`; callers do not change. Tests pass `new AppLogger()` or a silent fake.
 
 Never `console.log`: it writes synchronously to stdout and blocks the event loop under load. Enforce it with a lint rule.
 
@@ -128,7 +116,7 @@ LGPD and PCI-DSS make this a compliance rule, not a preference:
 - Full card number (PAN), CVV, CPF/CNPJ in clear, passwords, tokens, secrets, `Authorization` headers, cookies.
 - Whole request or response bodies of payment endpoints.
 
-Defense in layers: redact at the source (Pino `redact` with paths such as `req.headers.authorization`, `*.cpf`, `*.cardNumber`, `*.token`, censor `[REDACTED]`), redact again in the collector, and log only partial values when needed operationally (last 4 digits). Log `customerId`, never the document.
+Defense in layers: redact at the source (the `AppLogger` redactor, by field name, such as `req.headers.authorization`, `*.cpf`, `*.cardNumber`, `*.token`, censor `[REDACTED]`), redact again in the collector, and log only partial values when needed operationally (last 4 digits). Log `customerId`, never the document.
 
 ## Aggregation and retention
 
@@ -142,7 +130,7 @@ One fact, one line — never the same failure logged at several layers:
 
 | What | Logged by | Level |
 |------|-----------|-------|
-| Request in/out (method, route, status, duration) | `pino-http` middleware | `log` |
+| Request in/out (method, route, status, duration) | Request-logging middleware | `log` |
 | Business facts (`started`, `rejected` + reason, `finished`) | The use-case, inline | `log` |
 | Anomalies survived (retry, circuit opened, deferred registration) | The adapter, policy or use-case that reacted | `warn` |
 | Unexpected failure on HTTP | `UnhandledExceptionFilter` | `error` |
@@ -155,7 +143,7 @@ Use-cases and adapters do not log-and-rethrow: the edge already logs the error w
 
 - Structured JSON, stable `message` event names, typed fields.
 - Each failure is logged once, at the edge.
-- Inject Nest's `Logger`; log inline with the class name as context. No logging helpers, no `console.log`.
+- Inject `AppLogger` as a parameter property and scope it in the constructor (`this.logger = logger.forContext(X.name)`); no separate field declaration, no context argument per call. Log inline. No logging helpers, no `console.log`.
 - `correlationId` on every line, propagated through HTTP, outbox and queues.
 - Business rejections at `log`, never `error`.
 - Redact at the source; never log documents, card data, tokens or secrets.

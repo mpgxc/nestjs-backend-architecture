@@ -35,10 +35,10 @@ Goes through the domain and persists the aggregate. See `use-cases.md` for the f
 const payment = await this.repository.findById(input.paymentId);
 
 if (!payment) {
-  return Result.Err({ type: 'PAYMENT_NOT_FOUND', message: 'pagamento inexistente' });
+  return Result.Err(PaymentError.notFound());
 }
 
-const refunded = payment.refund();
+const refunded = payment.refund(new Date());
 
 if (refunded.isErr) {
   return refunded;
@@ -68,14 +68,14 @@ export type PaymentListResponse = {
   meta: { nextCursor: string | null; limit: number };
 };
 
-const MAX_LIMIT = 100;
-
 @Injectable()
 export class PaymentsQueryService {
+  private static readonly MAX_LIMIT = 100;
+
   constructor(private readonly dataSource: DataSource) {}
 
   async listByAccount(accountId: string, cursor: string | null, limit: number): Promise<PaymentListResponse> {
-    const pageSize = Math.min(limit, MAX_LIMIT);
+    const pageSize = Math.min(limit, PaymentsQueryService.MAX_LIMIT);
     const after = decodeCursor(cursor);
 
     const rows = await this.dataSource.query<PaymentListItem[]>(
@@ -98,7 +98,7 @@ export class PaymentsQueryService {
     return { data, meta: { nextCursor: encodeCursor(data[data.length - 1]), limit: pageSize } };
   }
 
-  async findDetail(paymentId: string, accountId: string): Promise<PaymentDetail | null> {
+  async findDetail(paymentId: string, accountId: string): Promise<Result<PaymentDetail, BusinessError>> {
     const rows = await this.dataSource.query<PaymentDetail[]>(
       `SELECT id, amount_cents AS "amountCents", status, pix_key AS "pixKey", created_at AS "createdAt"
          FROM payments
@@ -107,10 +107,10 @@ export class PaymentsQueryService {
     );
 
     if (rows.length === 0) {
-      return null;
+      return Result.Err(PaymentError.notFound());
     }
 
-    return rows[0];
+    return Result.Ok(rows[0]);
   }
 }
 ```
@@ -120,7 +120,7 @@ export class PaymentsQueryService {
 - Every collection has a cap on page size. Cursor pagination for app-facing lists, offset for backoffice — see `rest-api.md`.
 - Filter by owner (`account_id`) in the query itself, so another customer's resource is simply "not found".
 - Plain SQL is fine and often clearer than a query builder. TypeORM's `createQueryBuilder` is fine too when the query is dynamic; pick one per service.
-- The controller decides what "not found" means for HTTP (`null` → `404`); the query service does not return `Result`, because a read has no business rule to fail.
+- A list returns the plain DTO. A read that can miss (by id) or that receives raw input to validate (CPF/CNPJ, key) returns `Result`, built through the context's error class: `Result.Err(PaymentError.notFound())` becomes `404` through the status map. The controller never decides "not found": it just returns the call (`result-to-http.md`).
 
 ## Why the asymmetry
 

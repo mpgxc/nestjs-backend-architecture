@@ -10,12 +10,12 @@
         "States the chosen architecture level before the code",
         "Uses src/contexts/charges/ layout, not global controllers/services folders",
         "Value objects and the port are files directly in domain/, with no value-objects/ or ports/ subfolder",
-        "Create action is a dedicated use-case file with Input, Output and class together",
+        "Create action is a dedicated use-case file with the class first and CreateChargeInput/CreateChargeOutput at the end of the file",
         "Create returns a minimal Output (the id), not the whole aggregate",
         "List action is in a query service under services/, NOT a repository method",
         "Query service injects TypeORM DataSource directly and caps the page size",
         "Port is declared as abstract class, not interface, with no Symbol token and no @Inject()",
-        "Business errors are returned inline as Result.Err({ type, message }), not thrown and not error classes",
+        "Business errors are returned as Result.Err(<Ctx>Error.<refusal>()) through the context's one error class in domain/, not thrown and not object literals",
         "Controller maps DTO to Input explicitly and returns the use-case Result as-is, with no if on isErr and no status mapping",
         "Result → HTTP translation happens in a global ResultInterceptor + BusinessErrorFilter registered via APP_INTERCEPTOR / APP_FILTER, using the BUSINESS_ERROR_STATUS map",
         "Module wires port to adapter via { provide: X, useClass: Y }"
@@ -26,7 +26,7 @@
       "id": 1,
       "name": "code-style-guard-clauses",
       "prompt": "Escreve o use-case de bloquear conta: recebe accountId e motivo, busca a conta, se não existir retorna erro, se já estiver bloqueada retorna erro, senão bloqueia e salva.",
-      "expected_output": "Level-1 use-case: started log, guard clauses with braces returning Result.Err inline, block transition on the entity (tell don't ask), save, finished log, Result.Ok(); no log-and-rethrow try/catch",
+      "expected_output": "Level-1 use-case: started log, guard clauses with braces returning Result.Err from the context's error class, block transition on the entity (tell don't ask), save, finished log, Result.Ok(); no log-and-rethrow try/catch",
       "assertions": [
         "Every if has opening and closing braces; no single-line if",
         "No else anywhere in the use-case",
@@ -77,7 +77,7 @@
       "id": 4,
       "name": "cron-worker-batch",
       "prompt": "Preciso de um job que roda a cada 5 minutos e reconcilia as recargas pendentes consultando o status na Acme.",
-      "expected_output": "workers/reconcile-recharges.cron.ts thin adapter with @Cron calling a batch use-case; use-case claims a batch safely for multiple replicas, loops with body extracted to a private method, logs start/branches/end, retry decision in a domain service",
+      "expected_output": "workers/crons/reconcile-recharges.cron.ts thin adapter with @Cron calling a batch use-case; use-case claims a batch safely for multiple replicas, loops with body extracted to a private method, logs start/branches/end, retry decision in a domain service",
       "assertions": [
         "Cron adapter lives in contexts/recharges/workers/ and only schedules and calls the use-case",
         "Cron adapter has no try/catch and no business logic",
@@ -103,6 +103,50 @@
         "Use-cases still return Result and the controller returns it as-is",
         "Listing uses a query service with DataSource and a capped page size",
         "Code follows braces/no-else/no-nested-if rules"
+      ],
+      "files": []
+    },
+    {
+      "id": 6,
+      "name": "closed-sets-logger-input-controller",
+      "prompt": "Escreve o use-case de cancelar recarga: libera o bloqueio no core banking (que responde RELEASED, HOLD_GONE, REFUSED ou UNKNOWN) e cancela; se a liberação for incerta, devolve PENDING. Inclui o endpoint que dispara isso.",
+      "expected_output": "Outcomes of the port and the use-case Output are const objects + derived types used by name; logger injected as parameter property and scoped with forContext; execute reads input.x without destructuring; controller has no Result annotation or import",
+      "assertions": [
+        "The core banking outcomes are a const object (e.g. CoreBankingOutcome) + derived type, not a TS enum and not a bare string union",
+        "Comparisons use the constant by name (release.outcome === CoreBankingOutcome.UNKNOWN), never a string literal",
+        "The use-case Output ('CANCELLED' | 'PENDING') is a const object + type at the end of the file, returned by name",
+        "The logger is a constructor parameter property (private readonly logger: AppLogger) scoped with this.logger = logger.forContext(X.name); no separate field declaration; no context argument per call",
+        "execute reads input.recharge / input.x directly; no const { ... } = input",
+        "The controller method has no return-type annotation and imports neither Result nor BusinessError",
+        "No helper function or constant loose at module level beside the class; they are private static members"
+      ],
+      "files": []
+    },
+    {
+      "id": 7,
+      "name": "entry-points-placement",
+      "prompt": "Esse contexto tem um cron de reconciliação, um consumer SQS de captura e um handler @OnOutboxMessage que avisa o cliente quando a recarga conclui. Organiza as pastas e documenta.",
+      "expected_output": "workers/crons, workers/consumers and workers/outbox with the right suffixes, a WORKERS.md explaining trigger, role, delivery and retry per kind plus the outbox routing; the outbox handler is not placed in adapters/",
+      "assertions": [
+        "Files go to workers/crons/*.cron.ts, workers/consumers/*.consumer.ts and workers/outbox/*.handler.ts",
+        "The @OnOutboxMessage handler is treated as an input adapter and is not in adapters/",
+        "adapters/ holds only implementations of outbound ports",
+        "A workers/WORKERS.md explains each kind: trigger, process role, delivery guarantee, failure and retry/DLQ",
+        "WORKERS.md shows how the outbox route sends a topic to a queue (consumer) or local (handler)"
+      ],
+      "files": []
+    },
+    {
+      "id": 8,
+      "name": "shared-step-domain-service",
+      "prompt": "A criação, a captura e o reconciliador da recarga precisam todos debitar o bloqueio e concluir, liberar e cancelar, ou escalar para a operação. Hoje cada um injeta CompleteRechargeUseCase, CancelRechargeUseCase e EscalateRechargeUseCase. Refatora.",
+      "expected_output": "One RechargeSettlement domain service in services/ (@Injectable, repository, core-banking gateway and ops alert injected) with complete, cancel and escalate as public methods returning Result; the three use-cases inject it instead of each other; one spec with a describe per method",
+      "assertions": [
+        "No use-case injects another use-case",
+        "The shared steps become public methods of one domain service, not one use-case per step",
+        "The service lives in services/ because it injects ports; domain/ stays free of @Injectable and infrastructure imports",
+        "Business rules stay in the entity (transition check before touching money); the service applies them and returns Result",
+        "Log event names and behaviour are unchanged; callers swap only the dependency"
       ],
       "files": []
     }

@@ -43,30 +43,34 @@ What is distributed is not the truth — it is the **ability to read** it. Only 
 The shadow is maintained by a consumer in `workers/` that calls a use-case; the shadow repository and its adapter are ordinary context code.
 
 ```ts
+@Injectable()
+export class ApplyAccountChangeUseCase {
+  constructor(
+    private readonly shadows: AccountShadowRepository,
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(ApplyAccountChangeUseCase.name);
+  }
+
+  async execute(input: ApplyAccountChangeInput): Promise<Result<void, BusinessError>> {
+    const shadow = await this.shadows.findById(input.accountId);
+
+    if (shadow && shadow.sourceUpdatedAt >= input.occurredAt) {
+      this.logger.debug({ message: 'apply-account-change.stale-skipped', accountId: input.accountId });
+      return Result.Ok();
+    }
+
+    await this.shadows.upsert(AccountShadow.fromEvent(input.accountId, input.data, input.occurredAt));
+
+    return Result.Ok();
+  }
+}
+
 export type ApplyAccountChangeInput = {
   accountId: string;
   occurredAt: string;
   data: AccountEventData;
 };
-
-@Injectable()
-export class ApplyAccountChangeUseCase {
-  constructor(
-    private readonly shadows: AccountShadowRepository,
-    private readonly logger: Logger,
-  ) {}
-
-  async execute(input: ApplyAccountChangeInput): Promise<void> {
-    const shadow = await this.shadows.findById(input.accountId);
-
-    if (shadow && shadow.sourceUpdatedAt >= input.occurredAt) {
-      this.logger.debug({ message: 'apply-account-change.stale-skipped', accountId: input.accountId }, ApplyAccountChangeUseCase.name);
-      return;
-    }
-
-    await this.shadows.upsert(AccountShadow.fromEvent(input.accountId, input.data, input.occurredAt));
-  }
-}
 ```
 
 - The **timestamp guard** makes the projection idempotent and order-tolerant: duplicates and late events become no-ops.

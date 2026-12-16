@@ -11,7 +11,7 @@ A well-designed API can be guessed by someone who never read it. That comes from
 | Rule | Do | Avoid |
 |------|----|-------|
 | Plural nouns | `/accounts`, `/payments` | `/account`, `/getAccounts` |
-| kebab-case paths | `/payment-orders` | `/paymentOrders`, `/payment_orders` |
+| kebab-case paths | `/release-groups` | `/releaseGroups`, `/release_groups` |
 | No verbs | `POST /accounts` | `POST /createAccount` |
 | Shallow hierarchy (max 2 levels) | `/accounts/:id/transactions` | `/banks/:b/accounts/:a/cards/:c/limits/:l` |
 | Opaque ids (UUID) | `/accounts/9f1b4c…` | `/accounts/42` (enumerable) |
@@ -45,7 +45,7 @@ Non-CRUD business actions (`capture`, `refund`, `block`): prefer turning the ver
 | `500` | Bug or unexpected infrastructure failure — never for client errors |
 | `503` | Dependency unavailable or circuit open; return `Retry-After` |
 
-The business error → status mapping lives in one `Record` (`controllers.md`).
+The business error → status mapping lives in one class, `BusinessErrorStatus` (`result-to-http.md`).
 
 ## Headers
 
@@ -125,7 +125,7 @@ Every error body is `application/problem+json`:
 - Validation errors add an `errors` extension: `[{ "field": "email", "message": "formato inválido" }]`.
 - Never expose stack traces, SQL or internal messages in `detail`. Log them; do not return them.
 
-Built by the global `ResultInterceptor` + `BusinessErrorFilter` for business errors, and by the catch-all `UnhandledExceptionFilter` for everything else (`controllers.md`).
+Built by the global `ResultInterceptor` + `BusinessErrorFilter` for business errors, and by the catch-all `UnhandledExceptionFilter` for everything else (`result-to-http.md`).
 
 ## Versioning
 
