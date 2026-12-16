@@ -38,7 +38,6 @@
 @nestjs/ng-universal
 @nestjs/observe
 @nestjs/observe-browser
-@nestjs/outbox
 @nestjs/passport
 @nestjs/platform-express
 @nestjs/platform-fastify
