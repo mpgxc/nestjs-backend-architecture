@@ -29,6 +29,7 @@ jobs:
         run: .github/scripts/nestjs-watch.sh
 
       - name: Update the skill with Claude
+        id: claude
         if: steps.detect.outputs.found == 'true'
         uses: anthropics/claude-code-action@v1
         with:
@@ -59,3 +60,7 @@ jobs:
           claude_args: |
             --max-turns 40
             --allowedTools "Read,Edit,Write,Glob,Grep,WebFetch,Bash(git:*),Bash(gh pr create:*)"
+
+      - name: Show why Claude failed
+        if: failure() && steps.claude.outcome == 'failure'
+        run: jq -r '.[] | select(.type == "result") | .result // .errors // empty' "$RUNNER_TEMP/claude-execution-output.json"
