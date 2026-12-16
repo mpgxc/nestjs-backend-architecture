@@ -23,8 +23,8 @@ import { PostgresOutboxStore, fromTypeOrm } from '@nestjs/outbox/postgres';
 @Module({
   imports: [
     OutboxModule.forRootAsync({
-      transports: { sns: SnsOutboxTransport }, // a class: Nest creates it inside OutboxModule
-      imports: [SnsModule, ConfigModule], // what the transport class and the factory inject
+      transports: { sns: SnsOutboxTransport },
+      imports: [SnsModule, ConfigModule],
       inject: [ConfigService],
       useFactory: (config: ConfigService<Env, true>) => ({
         relay: { enabled: config.get('OUTBOX_RELAY', { infer: true }) !== 'off' },
@@ -44,7 +44,7 @@ import { PostgresOutboxStore, fromTypeOrm } from '@nestjs/outbox/postgres';
 export class OutboxInfraModule {}
 ```
 
-Tables live in their own schema (`nest_outbox`); in production run the package's `migrate` CLI in the deploy step and keep the module's auto-migrate off. Check the import paths against the installed version.
+`transports` takes the class (Nest creates it inside `OutboxModule`); `imports` brings what the transport and the factory inject. Tables live in their own schema (`nest_outbox`); in production run the package's `migrate` CLI in the deploy step and keep the module's auto-migrate off. Check the import paths against the installed version.
 
 **Draining in the repository.** Same place as before; `outbox.add()` takes the transaction's `EntityManager` (it refuses `dataSource.manager`) and `notify()` wakes the relay after commit:
 
@@ -156,15 +156,17 @@ export type IntegrationEvent<T> = {
 A poller in `infrastructure/outbox/` publishes pending rows. `FOR UPDATE SKIP LOCKED` lets several replicas run the relay concurrently without double-processing a row.
 
 ```ts
-const BATCH_SIZE = 50;
-
 @Injectable()
 export class OutboxRelay {
+  private static readonly BATCH_SIZE = 50;
+
   constructor(
     private readonly dataSource: DataSource,
     private readonly publisher: SnsPublisher,
-    private readonly logger: Logger,
-  ) {}
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(OutboxRelay.name);
+  }
 
   @Interval(2000)
   async flush(): Promise<void> {
@@ -175,7 +177,7 @@ export class OutboxRelay {
           ORDER BY occurred_at
           LIMIT $1
           FOR UPDATE SKIP LOCKED`,
-        [BATCH_SIZE],
+        [OutboxRelay.BATCH_SIZE],
       );
 
       for (const row of rows) {
@@ -188,11 +190,11 @@ export class OutboxRelay {
     try {
       await this.publisher.publish(OutboxMapper.toEnvelope(row), { groupId: row.aggregate_id, deduplicationId: row.id });
     } catch (error) {
-      this.logger.warn({ message: 'outbox.publish-failed', eventId: row.id, eventType: row.event_type, error }, OutboxRelay.name);
+      this.logger.warn({ message: 'outbox.publish-failed', eventId: row.id, eventType: row.event_type, error });
       return;
     }
 
-    await manager.update(OutboxModel, row.id, { status: 'PUBLISHED', publishedAt: new Date() });
+    await manager.update(OutboxModel, row.id, { status: OutboxStatus.PUBLISHED, publishedAt: new Date() });
   }
 }
 ```
@@ -200,6 +202,7 @@ export class OutboxRelay {
 - A row that fails to publish stays `PENDING` and is retried on the next tick; the rest of the batch continues.
 - The relay is **at-least-once**: a crash after publish but before commit sends the event again. That is expected. Do not chase exactly-once — make consumers idempotent (`idempotency.md`).
 - Keep `BATCH_SIZE` small: the transaction holds row locks while it publishes.
+- When the relay supports routing (`@nestjs/outbox`), a topic can go to a transport (SQS, SNS) or be delivered **local**, in process, to an `@OnOutboxMessage` handler. Local handlers are input adapters in `contexts/<ctx>/workers/outbox/` (`workers.md`).
 - For lower latency, Postgres `LISTEN/NOTIFY` can wake the relay on insert, with the poller kept as a safety net.
 
 ## Gotchas

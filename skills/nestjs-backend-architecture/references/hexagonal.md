@@ -31,7 +31,7 @@ export class BoletoPaidConsumer {
 }
 ```
 
-Every driving adapter maps its own input shape (DTO, message envelope, schedule config) to the use-case `Input`. None of them passes its raw payload into the core.
+Driving adapters live at the context root (the controller) and in `workers/{crons,consumers,outbox}/` — an `@OnOutboxMessage` handler is driving too, even though no network is involved. `adapters/` holds only the driven side. Every driving adapter maps its own input shape (DTO, message envelope, schedule config) to the use-case `Input`. None of them passes its raw payload into the core.
 
 ## Driven side
 

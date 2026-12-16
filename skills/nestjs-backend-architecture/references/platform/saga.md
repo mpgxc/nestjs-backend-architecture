@@ -31,8 +31,10 @@ export class PayBoletoSaga {
     private readonly accounts: CoreBankingGateway,
     private readonly boletos: BoletoGateway,
     private readonly sagaState: SagaStateRepository,
-    private readonly logger: Logger,
-  ) {}
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(PayBoletoSaga.name);
+  }
 
   async execute(payment: BoletoPayment): Promise<Result<void, BusinessError>> {
     const steps: SagaStep[] = [
@@ -78,7 +80,7 @@ export class PayBoletoSaga {
       return await step.run();
     } catch (error) {
       await this.sagaState.markUncertain(payment.id, step.name);
-      this.logger.warn({ message: 'pay-boleto-saga.step-uncertain', paymentId: payment.id, step: step.name }, PayBoletoSaga.name);
+      this.logger.warn({ message: 'pay-boleto-saga.step-uncertain', paymentId: payment.id, step: step.name });
       throw error;
     }
   }
@@ -123,7 +125,7 @@ export class PayBoletoWorkflow implements WorkflowRunner<PayBoletoInput, void> {
 
   async run(input: PayBoletoInput, ctx: WorkflowContext): Promise<void> {
     await ctx.step('block-balance', ({ idempotencyKey }) => this.unwrap(this.accounts.block(input, idempotencyKey)), {
-      compensate: () => this.accounts.release(input), // idempotent: keyed by the block it undoes
+      compensate: () => this.accounts.release(input),
     });
 
     await ctx.step('pay', ({ idempotencyKey, signal }) => this.unwrap(this.boleto.pay(input, idempotencyKey, signal)));
@@ -144,7 +146,7 @@ Start it in the same transaction as the write that triggers it: `workflowClient.
 The rules of this file map onto it:
 - **Business failure** (`Result.Err`) → `NonRetryableStepError`: no retry, compensations run.
 - **Infrastructure failure** (throw) → the step is retried. Its outcome is uncertain, so the step must be idempotent: pass `idempotencyKey` (`<instance id>:<step>`) to the provider, or consult the provider's state before acting. That replaces `UNCERTAIN` + reconciliation for in-flight runs; keep a reconciliation cron only for state the provider changes without telling us.
-- **Irreversible steps last**, compensations semantic and idempotent — unchanged.
+- **Irreversible steps last**, compensations semantic and idempotent (`release` is keyed by the block it undoes) — unchanged.
 - Determinism: all I/O inside `ctx.step`; use `ctx.now()`/`ctx.uuid()`; renaming or reordering steps breaks running instances (`WorkflowNonDeterminismError`) — ship a `version: 2` class instead. Step results are JSON (a `Date` comes back as a string).
 - Alert on status `compensation_failed`.
 

@@ -69,7 +69,7 @@ export class TypeOrmPaymentRepository implements PaymentRepository {
 ```
 
 - `implements`, not `extends` — the port is a contract, not inherited behavior.
-- The mapper (`PaymentMapper`, beside the adapter) uses `Payment.restore(...)` to rebuild the aggregate without re-validating or re-recording events.
+- The mapper (`PaymentMapper`, beside the adapter) converts columns to value objects (`Money.restore`, `PixKey.restore`) and calls `Payment.restore(id, props)` to rebuild the aggregate without re-validating, recomputing or re-recording events. That conversion never lives inside the entity (`domain.md`).
 - Persistence failures throw. The adapter never turns a database error into a `BusinessError`.
 
 **When the context publishes events** (level 2+), `save` also drains the aggregate's events into the outbox, in the same transaction as the state:

@@ -18,7 +18,7 @@ export class PaymentsController {
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @ApiCreatedResponse({ type: CreatePaymentResponse })
-  create(@Body() body: CreatePaymentRequest): Promise<Result<CreatePaymentOutput, BusinessError>> {
+  create(@Body() body: CreatePaymentRequest) {
     return this.createPayment.execute({
       accountId: body.accountId,
       amountCents: body.amountCents,
@@ -28,12 +28,12 @@ export class PaymentsController {
 
   @Post(':id/refunds')
   @HttpCode(HttpStatus.NO_CONTENT)
-  refund(@Param('id', ParseUUIDPipe) id: string): Promise<Result<void, BusinessError>> {
+  refund(@Param('id', ParseUUIDPipe) id: string) {
     return this.refundPayment.execute({ paymentId: id });
   }
 
   @Get()
-  list(@Query() query: ListPaymentsQuery): Promise<PaymentListResponse> {
+  list(@Query() query: ListPaymentsQuery) {
     return this.queries.listByAccount(query.accountId, query.cursor, query.limit);
   }
 }
@@ -50,97 +50,15 @@ URI, status, header, pagination and error-body conventions are in `rest-api.md`.
 A filter alone cannot see a `Result`: filters catch thrown exceptions, and the controller *returns* a value. Two global pieces in `commons/http/` do the translation, so no controller ever knows a business status code:
 
 1. **`ResultInterceptor`** inspects what the handler returned. `Ok` → its `value` becomes the response body. `Err` → it throws `BusinessErrorException` carrying the `BusinessError`. Anything that is not a `Result` (a query-service DTO) passes untouched.
-2. **`BusinessErrorFilter`** catches `BusinessErrorException`, looks the status up in the status map and writes an RFC 9457 `application/problem+json` body.
+2. **`BusinessErrorFilter`** catches `BusinessErrorException`, looks the status up in `BusinessErrorStatus` and writes an RFC 9457 `application/problem+json` body through `Problem.write`.
 
-```ts
-export class BusinessErrorException extends Error {
-  constructor(readonly error: BusinessError) {
-    super(error.message);
-    this.name = BusinessErrorException.name;
-  }
-}
-```
+Everything else thrown ends in the catch-all `UnhandledExceptionFilter` (400 validation, 401/403, 503 with `Retry-After` for `ProviderUnavailableError`, 500). All of it is registered once in `HttpCommonsModule`, catch-all filter first. The canonical code of every piece, the registration order and the pitfalls are in `result-to-http.md`.
 
-```ts
-@Injectable()
-export class ResultInterceptor implements NestInterceptor {
-  intercept(_context: ExecutionContext, next: CallHandler): Observable<unknown> {
-    return next.handle().pipe(map((data) => this.unwrap(data)));
-  }
-
-  private unwrap(data: unknown): unknown {
-    if (!isResult(data)) {
-      return data;
-    }
-
-    if (data.isErr) {
-      throw new BusinessErrorException(data.error as BusinessError);
-    }
-
-    return data.value;
-  }
-}
-```
-
-```ts
-@Catch(BusinessErrorException)
-export class BusinessErrorFilter implements ExceptionFilter {
-  constructor(
-    private readonly cls: ClsService,
-    private readonly logger: Logger,
-  ) {}
-
-  catch(exception: BusinessErrorException, host: ArgumentsHost): void {
-    const response = host.switchToHttp().getResponse<Response>();
-    const status = BUSINESS_ERROR_STATUS[exception.error.type];
-
-    this.logger.debug({ message: 'http.business-error', code: exception.error.type, status }, BusinessErrorFilter.name);
-
-    response
-      .status(status)
-      .type('application/problem+json')
-      .json({
-        type: `https://api.example.com/errors/${exception.error.type.toLowerCase().replaceAll('_', '-')}`,
-        title: exception.error.message,
-        status,
-        code: exception.error.type,
-        correlationId: this.cls.getId(),
-        timestamp: new Date().toISOString(),
-      });
-  }
-}
-```
-
-Registered once in `AppModule` as providers, so both get dependency injection (prefer this over `app.useGlobalFilters(new ...)`):
-
-```ts
-@Module({
-  providers: [
-    { provide: APP_INTERCEPTOR, useClass: ResultInterceptor },
-    { provide: APP_FILTER, useClass: UnhandledExceptionFilter },
-    { provide: APP_FILTER, useClass: BusinessErrorFilter },
-  ],
-})
-export class AppModule {}
-```
-
-`UnhandledExceptionFilter` (`@Catch()`, everything else) turns infrastructure failures into a problem+json `500` — or `503` with `Retry-After` for `ProviderUnavailableError` — logs them at `error`, and never leaks a stack trace or internal message. Nest tries `APP_FILTER` providers in reverse registration order, so the specific `BusinessErrorFilter` is registered **last** to be tried first.
-
-The interceptor only applies to HTTP. Workers never see it: at a worker edge the `Result` already stopped in the use-case (`workers.md`).
+The interceptor only applies to HTTP. Workers never see it: at a worker edge the use-case `Result` is read by the worker (`workers.md`).
 
 ## The status map
 
-One `Record` in `commons/http/business-error-status.ts` maps every business error type to a status. Because the key type is the `BusinessErrorType` union, adding a new error type without a status is a compile error — the mapping cannot drift.
-
-```ts
-export const BUSINESS_ERROR_STATUS: Record<BusinessErrorType, HttpStatus> = {
-  INVALID_AMOUNT: HttpStatus.BAD_REQUEST,
-  INVALID_PIX_KEY: HttpStatus.BAD_REQUEST,
-  PAYMENT_NOT_FOUND: HttpStatus.NOT_FOUND,
-  INVALID_TRANSITION: HttpStatus.CONFLICT,
-  INSUFFICIENT_LIMIT: HttpStatus.UNPROCESSABLE_ENTITY,
-};
-```
+One class in `commons/http/business-error-status.ts` (`BusinessErrorStatus.of(type)`) maps every business error type to a status, over a `Record<BusinessErrorType, HttpStatus>`: adding a new error type without a status is a compile error, so the mapping cannot drift (code in `result-to-http.md`).
 
 Choosing statuses:
 - Input that fails a value-object rule → `400`.
@@ -169,7 +87,7 @@ The use-case's `Input` is a domain-facing type. The controller maps DTO → `Inp
 
 - One controller per context, at the context root.
 - Map DTO → `Input` explicitly; never pass the DTO to the use-case.
-- Controllers return the use-case `Result` directly; `ResultInterceptor` + `BusinessErrorFilter` are the only place `Result` becomes HTTP.
+- Controllers return the use-case call directly and never mention `Result`: no return-type annotation (it is inferred), no `Result`/`BusinessError` import, no `isErr`. `ResultInterceptor` + `BusinessErrorFilter` are the only place `Result` is handled and becomes HTTP.
 - The status map is the single source of truth for business error → status.
 - The use-case `Output` is the response contract: minimal, client-named, documented with an explicit Swagger response type.
 - No business logic, no repository, no `try/catch` in the controller.

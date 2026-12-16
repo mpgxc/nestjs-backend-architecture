@@ -104,8 +104,8 @@ New clients use `@nestjs/http-client` (Nest 11+, Node 20.19+; fetch-based, Promi
   imports: [
     HttpClientModule.registerAsync({
       name: 'acme',
-      interceptors: [AcmeAuthInterceptor], // classes go next to useFactory, never in its return
-      imports: [AcmeAuthModule], // what the interceptor class injects (AcmeAuthService)
+      interceptors: [AcmeAuthInterceptor],
+      imports: [AcmeAuthModule],
       inject: [ConfigService],
       useFactory: (config: ConfigService<Env, true>) => ({
         baseUrl: config.get('ACME_BASE_URL', { infer: true }),
@@ -137,13 +137,14 @@ export class AcmeClient {
 
       return data;
     } catch (error) {
-      throw toAcmeApiError(error);
+      throw AcmeApiError.from(error);
     }
   }
 }
 ```
 
-- `toAcmeApiError` maps `HttpResponseError` (`status`, `body`) → `new AcmeApiError(status, body?.errorCode)`; `HttpTimeoutError` / `HttpNetworkError` → `new AcmeApiError(null, null)`.
+- `interceptors` takes classes, next to `useFactory` and never in its return; `imports` brings what they inject (`AcmeAuthService`).
+- `AcmeApiError.from` (a static method of the error class, not a loose function) maps `HttpResponseError` (`status`, `body`) → `new AcmeApiError(status, body?.errorCode)`; `HttpTimeoutError` / `HttpNetworkError` → `new AcmeApiError(null, null)`.
 - **Retries are on by default** (3 attempts, GET/HEAD/OPTIONS/PUT/DELETE, on network errors, timeouts, 408/429/5xx, honoring `Retry-After`). POST is never retried unless opted in. Keep this retry **or** the `@nestjs/resilience` preset's, not both (`resilience.md`); the breaker still comes from the preset.
 - `params` fills `:name` path segments (encoded); `query` is the query string — the opposite of axios's `params`.
 - Auth goes in an `HttpClientInterceptor` (`intercept(request, next)`), which runs once per attempt, so a retry gets a fresh token. With a `baseUrl`, credentials are never sent to another origin.
@@ -159,8 +160,10 @@ Implements the port; translates both directions:
 export class AcmePixGateway implements PixGateway {
   constructor(
     private readonly client: AcmeClient,
-    private readonly logger: Logger,
-  ) {}
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(AcmePixGateway.name);
+  }
 
   async dispatch(payment: Payment): Promise<Result<void, BusinessError>> {
     const request = AcmePixMapper.toPaymentRequest(payment);
@@ -176,7 +179,7 @@ export class AcmePixGateway implements PixGateway {
 
   private translateError(error: unknown, paymentId: string): Result<void, BusinessError> {
     if (error instanceof BrokenCircuitError) {
-      throw new ProviderUnavailableError('acme', 'circuit open');
+      throw new ProviderUnavailableError(Provider.ACME, 'circuit open');
     }
 
     if (!(error instanceof AcmeApiError)) {
@@ -184,17 +187,17 @@ export class AcmePixGateway implements PixGateway {
     }
 
     if (error.isAvailabilityFault()) {
-      throw new ProviderUnavailableError('acme', `status ${error.httpStatus ?? 'network'}`);
+      throw new ProviderUnavailableError(Provider.ACME, `status ${error.httpStatus ?? 'network'}`);
     }
 
-    this.logger.log({ message: 'acme-pix.rejected', paymentId, httpStatus: error.httpStatus, code: error.code }, AcmePixGateway.name);
+    this.logger.log({ message: 'acme-pix.rejected', paymentId, httpStatus: error.httpStatus, code: error.code });
 
     return AcmePixMapper.toBusinessError(error);
   }
 }
 ```
 
-- `AcmePixMapper` (beside the adapter) converts cents to the vendor's decimal format, maps vendor status strings to our enums, and maps vendor error codes to `BusinessError` objects with a `PIX_*` type — inline objects, no error classes.
+- `AcmePixMapper` (beside the adapter) converts cents to the vendor's decimal format, maps vendor status strings to our `const` status objects, and maps vendor error codes to the context's error class (`PixError.<refusal>()`, `extends BusinessError`) — never inline objects.
 - Our id is sent as the idempotency key: a retry is provably the same operation.
 - If the vendor renames a field, exactly one file changes. Nothing in the domain knows Acme exists.
 
@@ -204,9 +207,9 @@ The adapter decides what a vendor failure **means**:
 
 | Vendor failure | Meaning | Becomes |
 |----------------|---------|---------|
-| 400 / 422 with a validation code | Our request is invalid for the vendor | `Result.Err({ type: 'PIX_INVALID_REQUEST', ... })` |
+| 400 / 422 with a validation code | Our request is invalid for the vendor | `Result.Err(PixError.invalidRequest(code))` |
 | Domain refusal code (invalid key, closed account, insufficient funds) | Business outcome | `Result.Err` with a specific type |
-| 404 on consult | Unknown at the vendor | `Result.Err({ type: 'PIX_PAYMENT_NOT_FOUND', ... })` |
+| 404 on consult | Unknown at the vendor | `Result.Err(PixError.paymentNotFound())` |
 | 409 idempotency conflict | Same key, different payload — a bug on our side | `throw` |
 | 401 / 403 | Credential problem — alert, not business | `throw` |
 | 429, 5xx, timeout, network, circuit open | Availability | `throw ProviderUnavailableError` |

@@ -45,29 +45,31 @@ export class AccountEventsConsumer {
   constructor(
     private readonly applyAccountChange: ApplyAccountChangeUseCase,
     private readonly closeAccountShadow: CloseAccountShadowUseCase,
-    private readonly logger: Logger,
-  ) {}
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(AccountEventsConsumer.name);
+  }
 
   @SqsMessageHandler('cards-account-events', false)
   async handle(message: Message): Promise<void> {
     const event = parseEnvelope<AccountEventData>(message);
 
-    if (event.eventType === 'AccountClosed') {
+    if (event.eventType === AccountEventType.CLOSED) {
       await this.closeAccountShadow.execute({ accountId: event.aggregateId, occurredAt: event.occurredAt });
       return;
     }
 
-    if (event.eventType === 'AccountUpdated' || event.eventType === 'AccountStatusChanged') {
+    if (event.eventType === AccountEventType.UPDATED || event.eventType === AccountEventType.STATUS_CHANGED) {
       await this.applyAccountChange.execute({ accountId: event.aggregateId, occurredAt: event.occurredAt, data: event.data });
       return;
     }
 
-    this.logger.debug({ message: 'account-events.ignored', eventId: event.eventId, eventType: event.eventType }, AccountEventsConsumer.name);
+    this.logger.debug({ message: 'account-events.ignored', eventId: event.eventId, eventType: event.eventType });
   }
 
   @SqsConsumerEventHandler('cards-account-events', 'processing_error')
   onProcessingError(error: Error, message: Message): void {
-    this.logger.error({ message: 'account-events.processing-error', messageId: message.MessageId, error }, AccountEventsConsumer.name);
+    this.logger.error({ message: 'account-events.processing-error', messageId: message.MessageId, error });
   }
 }
 ```

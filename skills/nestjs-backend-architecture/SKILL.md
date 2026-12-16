@@ -27,10 +27,11 @@ Apply these unless the user says otherwise:
 1. **Contexts, feature-first.** One folder per bounded context in `src/contexts/<ctx>/`. `infrastructure/` and `commons/` are global.
 2. **Port only for external I/O.** Database, vendor, another service, queue → port. Internal collaborator with no I/O → plain concrete class. Never abstract for symmetry.
 3. **Ports are `abstract class`, never `interface`** — the class is its own DI token. No `Symbol`, no `@Inject(...)`. Ports live flat in `domain/`.
-4. **Business errors are values.** Return `Result<T, BusinessError>`, built inline with `Result.Ok(...)` / `Result.Ok()` / `Result.Err({ type, message })`. Guard with `if (x.isErr) { return x; }`. Controllers return the `Result` as-is; a global `ResultInterceptor` + `BusinessErrorFilter` turn it into HTTP. `throw` only for infrastructure failures.
-5. **CQS.** Commands → one use-case per action, through the repository port, returning `void` by default. Queries → one query service per context in `services/`, injecting TypeORM's `DataSource`.
-6. **Code style.** Braces on every block, fail fast with guard clauses, no `else`, no nested `if`, no inline comments (docstrings only), structured logs inline for business facts, `try/catch` only to react to a failure. See `references/code-style.md` — every generated example must pass its checklist.
-7. **Correctness rules are not ceremony** and apply at any level: money in integer cents, no PII in logs, `Idempotency-Key` on money-moving endpoints, idempotent consumers, outbox for every published event.
+4. **Business errors are values.** Return `Result<T, BusinessError>`, built with `Result.Ok(...)` / `Result.Ok()` / `Result.Err(<Ctx>Error.<refusal>())`, where `<Ctx>Error extends BusinessError` is the context's one standardized error class, with a static factory per refusal. Guard with `if (x.isErr) { return x; }`. Controllers return the call as-is and never declare, import or inspect `Result` (return type inferred); a global `ResultInterceptor` + `BusinessErrorFilter` turn it into HTTP. `throw` only for infrastructure failures.
+5. **CQS.** Commands → one use-case per journey, with a single public `execute`, through the repository port; every use-case returns `Result`, `Result<void, BusinessError>` when there is nothing to return. A use-case never injects another use-case: a business step several journeys share (debit and complete, release and cancel, escalate) is a method of a domain service, one public method per step. Queries → one query service per context in `services/`, injecting TypeORM's `DataSource`.
+6. **Code style.** Braces on every block, fail fast with guard clauses, no `else`, no nested `if`, no inline comments (docstrings only), structured logs inline for business facts, `try/catch` only to react to a failure. No loose string literals: every closed set (status, outcome, kind, reason, role, word-valued `Output`) is a `const` object + derived type, never TS `enum`, enforced by `src/architecture.spec.ts`. Nothing loose beside a class: helpers and constants are `private static` members. `execute` reads `input.x`, never destructures it. The logger is injected as a parameter property and scoped in the constructor with `forContext`. See `references/code-style.md` — every generated example must pass its checklist.
+7. **Entities have one shape (level 1+).** `Entity<Props>` base with `id: string` and a `props` object; private constructor; `create(id, input)` validates and decides derived state (status never comes from the caller); `restore(id, props)` rebuilds without validating; getters only for what is read outside; transitions mutate `props` and call `touch(now)`. Data shapes are `type`; `interface` only for its own reasons (merging, augmentation). See `references/domain.md`.
+8. **Correctness rules are not ceremony** and apply at any level: money in integer cents, no PII in logs, `Idempotency-Key` on money-moving endpoints, idempotent consumers, outbox for every published event.
 
 If a request conflicts with these, follow the user's instruction — but say once, briefly, what the convention would have been and why.
 
@@ -45,15 +46,15 @@ src/
 │     ├─ payments.module.ts         # composition root of the context
 │     ├─ use-cases/                 # COMMANDS — flat, one file per action (+ .spec.ts)
 │     ├─ domain/                    # flat: types/entities, value objects, domain services, ports
-│     ├─ workers/                   # level 2+: cron jobs (*.cron.ts), queue consumers (*.consumer.ts)
-│     ├─ services/                  # only if needed — the query service
-│     └─ adapters/                  # only if needed — port implementations for this context
+│     ├─ workers/                   # level 2+: crons/ (*.cron.ts), consumers/ (*.consumer.ts), outbox/ (*.handler.ts), WORKERS.md
+│     ├─ services/                  # only if needed — the query service, domain services that inject ports
+│     └─ adapters/                  # only if needed — implementations of this context's outbound ports
 ├─ infrastructure/                  # GLOBAL: database, http, logger, messaging, outbox, integrations/<vendor>, health
-├─ commons/                         # GLOBAL: Result, BusinessError, UnitOfWork, AggregateRoot, HTTP error mapping
+├─ commons/                         # GLOBAL: Result, BusinessError, UnitOfWork, Entity, AggregateRoot, HTTP error mapping
 └─ app.module.ts
 ```
 
-**Where does this file go?** Write action → `use-cases/`. Read → query service in `services/`. Business rule, value object or port → `domain/` (flat). Implementation of this context's port → `adapters/`. Shared concrete or operational job → `infrastructure/`. Cron or queue entry point → `workers/`. HTTP concern → context root, beside the controller.
+**Where does this file go?** Write action → `use-cases/`. Read → query service in `services/`. Business rule, value object or port → `domain/` (flat). Business step shared by several use-cases that needs ports → domain service in `services/`. Implementation of this context's outbound port → `adapters/`. Shared concrete or operational job → `infrastructure/`. Cron → `workers/crons/`; queue consumer → `workers/consumers/`; outbox handler → `workers/outbox/` (an input adapter, never `adapters/`). HTTP concern → context root, beside the controller.
 
 ## NestJS 12: first-party before hand-rolled
 
@@ -75,7 +76,7 @@ This skill decides **architecture** (levels, contexts, Result, ports). For **fra
 | End-user auth (sessions, JWT, API keys, MFA) and policies | `@nestjs/authentication` + `@nestjs/authorization` (global deny-by-default guards, `@Public()`, `@Can(Policy, 'ability')`) | Passport + hand guards | official `nestjs-auth` skill |
 | Request validation | `@Body({ schema })` + `StandardSchemaValidationPipe` (Zod 4); env: `ConfigModule` `validationSchema` takes any Standard Schema | custom Zod pipe | `bootstrap.md` |
 | Stable error codes in HTTP errors | `HttpException` option `errorCode` | code in the message string | `result-to-http.md` |
-| JSON logs | `ConsoleLogger({ json: true })`; extra object args become structured `params` | a logger wrapper per service | `logging.md` |
+| JSON logs | `ConsoleLogger({ json: true })`, extended once as `AppLogger` (+ `forContext`, redaction) in `infrastructure/logger/`; extra object args become structured `params` | a logger wrapper per service | `logging.md` |
 
 The architecture rules still hold on top of them: the use-case stays transport-agnostic, the outbox is written in the aggregate's save transaction, the vendor client is the only place resilience policies live, Result stops at the edge. Every stateful package (locks, outbox, idempotency, workflows, webhooks, auth) refuses to start in production without a shared store: register the Postgres store on the service's own database and run its migrations in the deploy step. The write pattern is always the same: pass the transaction, call `notify()` after commit. Retry at one layer only: `@nestjs/http-client`, a resilience preset and an outbox/workflow step all retry by default.
 
@@ -88,17 +89,18 @@ Project conventions for Nest 12 apps: ESM (`"type": "module"`, relative imports 
 Read the file for the topic at hand — do not load them all.
 
 **Start here for any code**
-- `references/code-style.md` — braces, fail fast, no else, no nested ifs, Object Calisthenics as review signals, comments, inline logging, try/catch only to react, checklist.
-- `references/bootstrap.md` — day-1 setup of a new project: env validation, request validation as problem+json, catch-all filter, migrations, health, graceful shutdown, ESLint rules that enforce the style.
+- `references/code-style.md` — braces, fail fast, no else, no nested ifs, no loose string literals (+ the `architecture.spec.ts` guard), nothing loose beside a class, `input.x` without destructuring, Object Calisthenics as review signals, comments, inline logging, try/catch only to react, checklist.
+- `references/bootstrap.md` — day-1 setup of a new project: env validation, the HTTP edge (`result-to-http.md`), migrations, health, graceful shutdown, ESLint rules that enforce the style.
 
 **Levels 0–1: structure and rules**
 - `references/project-structure.md` — full tree, context folders, placement questions, dependency rule, naming.
-- `references/use-cases.md` — use-case examples per level, Input/Output, logging and failure policy, batch use-cases.
-- `references/controllers.md` — one controller returning the `Result`, `ResultInterceptor` + `BusinessErrorFilter`, status map, Output as response contract.
+- `references/use-cases.md` — one journey per use-case, single `execute`, `Input`/`Output` at the end of the file, use-case examples per level, logging and failure policy, batch use-cases.
+- `references/controllers.md` — one controller that only forwards the use-case call (never references `Result`), how status codes are chosen, Output as response contract.
+- `references/result-to-http.md` — every piece of the Result → HTTP chain with canonical code: `ResultInterceptor`, `BusinessErrorException`, `BusinessErrorFilter`, `BusinessErrorStatus`, catch-all `UnhandledExceptionFilter`, `ProviderUnavailableError`, `Problem` (problem+json), `RequestValidationPipe`, header decorator, `CorrelationId`, `HttpCommonsModule` order, adapter translation, pitfalls.
 - `references/cqs.md` — query service with `DataSource`, cursor pagination, why the repository is write-side only.
 - `references/repositories.md` — abstract-class ports, TypeORM adapter, wiring, test fakes; outbox drain only when publishing.
-- `references/result-pattern.md` — `Result` with `isOk`/`isErr`, threading, inline `BusinessError`, where Result stops.
-- `references/domain.md` — matching the model to the level, value objects with rules, entities, transitions, domain services, events when publishing.
+- `references/result-pattern.md` — `Result` with `isOk`/`isErr`, threading, `BusinessError` and the per-context error class, where Result stops.
+- `references/domain.md` — matching the model to the level, value objects with rules, the `Entity` base and entity anatomy (`create`/`restore`, immutable aggregates, `type` vs `interface`), transitions, domain services, events when publishing.
 - `references/transactions.md` — when one transaction must cover several writes; the `UnitOfWork` port.
 - `references/testing.md` — domain unit tests, use-case specs with fakes, integration tests on real Postgres, few e2e.
 - `references/rest-api.md` — URIs, statuses, headers, payload, pagination, RFC 9457, versioning.
@@ -110,8 +112,8 @@ Read the file for the topic at hand — do not load them all.
 - `references/outbox.md` — `@nestjs/outbox` with an SNS transport, then the hand-rolled version; dual write, drain in the repository, envelope, relay.
 - `references/messaging-pubsub.md` — SNS → SQS per consumer, event design, consumers, failure kinds, DLQ.
 - `references/idempotency.md` — `OutboxInbox` in consumers and `@Idempotent` on routes; two layers, the claim-before-process trap, API idempotency keys.
-- `references/workers.md` — cron with `@nestjs/schedule` + `@nestjs/locks`, queue workers, multi-replica safety, batch processing.
-- `references/logging.md` — structured events, who logs what, Nest `Logger` + Pino, correlation id, PII redaction.
+- `references/workers.md` — `workers/{crons,consumers,outbox}` and `WORKERS.md`, cron with `@nestjs/schedule` + `@nestjs/locks`, outbox handlers vs queue consumers, multi-replica safety, batch processing.
+- `references/logging.md` — structured events, who logs what, `AppLogger` scoped with `forContext`, correlation id, PII redaction.
 - `references/bounded-contexts.md` — domain vs integration events, choosing events / replicas / sync calls, ACL.
 - `references/hexagonal.md` — driving vs driven, gateway vs adapter, service-to-service as the same pattern.
 
@@ -126,4 +128,4 @@ Promote a context only under real pressure: an invariant appears (0 → 1); a ve
 
 ## Style
 
-Match the existing codebase over these conventions when they conflict — consistency within a project beats global purity — except for the correctness rules in default 7, which always apply. Prefer explicit, readable code over clever code: no wrapper layers that only forward calls, no helpers that hide logs, no comments restating the code, nothing the context's level does not need.
+Match the existing codebase over these conventions when they conflict — consistency within a project beats global purity — except for the correctness rules in default 8, which always apply. Prefer explicit, readable code over clever code: no wrapper layers that only forward calls, no helpers that hide logs, no comments restating the code, nothing the context's level does not need.

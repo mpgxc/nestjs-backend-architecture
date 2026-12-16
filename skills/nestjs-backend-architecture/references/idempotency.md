@@ -28,7 +28,7 @@ async handle(message: Message): Promise<void> {
   );
 
   if (outcome.duplicate) {
-    this.logger.debug({ message: 'payment-created.duplicate-skipped', eventId: event.eventId }, PaymentCreatedConsumer.name);
+    this.logger.debug({ message: 'payment-created.duplicate-skipped', eventId: event.eventId });
   }
 }
 ```
@@ -38,7 +38,7 @@ That closes the `contains`/`add` race of the hand-rolled version. When the side 
 **HTTP (and Nest microservice handlers): `@nestjs/idempotency`.** Replaces the hand-built key table and interceptor of [API idempotency keys](#api-idempotency-keys):
 
 ```ts
-IdempotencyModule.forRoot({ scope: (req: { user?: User }) => req.user?.id }) // root module, once
+IdempotencyModule.forRoot({ scope: (req: { user?: User }) => req.user?.id })
 
 @Post(':id/pay')
 @Idempotent({ required: true })
@@ -46,6 +46,7 @@ pay(@Param('id') id: string, @Body() dto: PayOrderDto) { … }
 ```
 
 - It fingerprints scope + method + URL + body; same key + different request → `422 IDEMPOTENCY_KEY_REUSED`; first request still running → `409 IDEMPOTENCY_KEY_IN_USE` with `Retry-After`; `required: true` without a key → `400`.
+- `IdempotencyModule.forRoot` once, in the root module.
 - Always set `scope` (per user/tenant) except where one namespace is deliberate (provider webhooks: `scope: false`).
 - The package ships **no** store: implement `IdempotencyStore` (4 methods) on Postgres or Redis in `infrastructure/`. In production it refuses to start in memory.
 - `@Idempotent()` works on `@EventPattern` handlers (`keyFrom` the envelope's `eventId`), **not** on `@ssut/nestjs-sqs` handlers, which are outside Nest's pipeline — use `OutboxInbox` there.
@@ -63,22 +64,24 @@ export class PaymentCreatedConsumer {
   constructor(
     private readonly processed: ProcessedMessages,
     private readonly postEntry: PostLedgerEntryUseCase,
-    private readonly logger: Logger,
-  ) {}
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(PaymentCreatedConsumer.name);
+  }
 
   @SqsMessageHandler('ledger-payment-created', false)
   async handle(message: Message): Promise<void> {
     const event = parseEnvelope<PaymentCreatedData>(message);
 
     if (await this.processed.contains(event.eventId)) {
-      this.logger.debug({ message: 'payment-created.duplicate-skipped', eventId: event.eventId }, PaymentCreatedConsumer.name);
+      this.logger.debug({ message: 'payment-created.duplicate-skipped', eventId: event.eventId });
       return;
     }
 
     const result = await this.postEntry.execute({ paymentId: event.data.paymentId, amountCents: event.data.amountCents, sourceEventId: event.eventId });
 
     if (result.isErr) {
-      this.logger.log({ message: 'payment-created.rejected', eventId: event.eventId, reason: result.error.type }, PaymentCreatedConsumer.name);
+      this.logger.log({ message: 'payment-created.rejected', eventId: event.eventId, reason: result.error.type });
     }
 
     await this.processed.add(event.eventId);
@@ -123,14 +126,16 @@ Layer 1 is the optimization. Layer 2 is the correctness guarantee.
 A consumer that maintains a local replica (`platform/read-models.md`) is idempotent and order-tolerant by comparing timestamps: apply the event only if it is newer than what is stored.
 
 ```ts
-async execute(input: ApplyAccountChangeInput): Promise<void> {
+async execute(input: ApplyAccountChangeInput): Promise<Result<void, BusinessError>> {
   const shadow = await this.shadows.findById(input.accountId);
 
   if (shadow && shadow.sourceUpdatedAt >= input.occurredAt) {
-    return;
+    return Result.Ok();
   }
 
   await this.shadows.upsert(AccountShadowMapper.fromEvent(input));
+
+  return Result.Ok();
 }
 ```
 

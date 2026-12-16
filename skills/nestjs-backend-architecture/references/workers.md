@@ -1,27 +1,42 @@
-# Workers: Cron Jobs and Queue Consumers
+# Workers: Crons, Queue Consumers and Outbox Handlers
 
-Contents: [Workers are input adapters](#workers-are-input-adapters) · [Placement and naming](#placement-and-naming) · [Cron worker](#cron-worker) · [Batch use-case](#batch-use-case) · [Queue consumer](#queue-consumer) · [Where Result stops](#where-result-stops) · [Rules](#rules)
+Contents: [Workers are input adapters](#workers-are-input-adapters) · [Placement and naming](#placement-and-naming) · [Cron worker](#cron-worker) · [Batch use-case](#batch-use-case) · [Queue consumer](#queue-consumer) · [Outbox handler](#outbox-handler) · [WORKERS.md](#workersmd) · [Where Result stops](#where-result-stops) · [Rules](#rules)
 
 ## Workers are input adapters
 
-A cron trigger, a queue consumer and an HTTP controller are the same kind of thing: an **input adapter**. Each translates an external trigger — a request, a schedule tick, a queued message — into a call to a use-case with the `Input` already assembled. None of them hold business logic, and the use-case does not know or care which one called it.
+A cron trigger, a queue consumer, an outbox handler and an HTTP controller are the same kind of thing: an **input adapter**. Each translates an external trigger — a request, a schedule tick, a queued message — into a call to a use-case with the `Input` already assembled. None of them hold business logic, and the use-case does not know or care which one called it.
 
 If the same reconciliation later also needs a manual "reprocess now" endpoint or a queue trigger, add another thin adapter calling the same use-case. The use-case, the domain service and the repository never change.
 
 ## Placement and naming
 
-Business workers live in `contexts/<ctx>/workers/`:
+Business workers live in `contexts/<ctx>/workers/`, one subfolder per kind of trigger, explained by a `WORKERS.md` beside them:
 
 ```
 contexts/recharges/
 ├─ recharges.controller.ts
 ├─ workers/
-│  ├─ reconcile-recharges.cron.ts      ReconcileRechargesCron
-│  └─ recharge-requested.consumer.ts   RechargeRequestedConsumer
+│  ├─ WORKERS.md
+│  ├─ crons/
+│  │  └─ reconcile-recharges.cron.ts       ReconcileRechargesCron
+│  ├─ consumers/
+│  │  └─ capture-recharge.consumer.ts      CaptureRechargeConsumer
+│  └─ outbox/
+│     └─ notify-customer.handler.ts        NotifyCustomerHandler
 ├─ use-cases/
 │  └─ reconcile-recharges.use-case.ts
 └─ ...
 ```
+
+| Folder | Woken by | Delivery | Failure and retry |
+|---|---|---|---|
+| `crons/` | The clock (`@Cron`) | One replica per run (lock or claim), no overlap (`waitForCompletion`) | Log and wait for the next tick; progress comes from the state in the database |
+| `consumers/` | A message on an external broker (SQS) | At least once, may duplicate | Returning the message acks it. Leaving it lets visibility expire and the message come back. After `maxReceiveCount`, it goes to the broker's DLQ |
+| `outbox/` | An outbox event delivered in process by the relay (`@OnOutboxMessage`) | At least once | A throw makes the relay retry with backoff. A non-retryable error goes to the outbox dead-letter, in the database |
+
+The question is "who wakes me up?": the clock, a queue or an outbox event. `workers/` names the kind of entry point, not the process role. An outbox handler runs wherever the relay polls, often the `api` role, so say in `WORKERS.md` and in the module which role registers each file.
+
+A handler that the outbox relay calls is an **input adapter**. It never goes in `adapters/`, which only holds implementations of the context's own outbound ports. If a file in `adapters/` implements no port, it is misplaced.
 
 Operational jobs that are not business (outbox relay, cleanup of published outbox rows, cache warmers) live in `infrastructure/`.
 
@@ -61,17 +76,17 @@ export class SchedulingModule {}
 ### The worker
 
 ```ts
-const RECONCILE_BATCH_SIZE = 100;
-
 @Injectable()
 export class ReconcileRechargesCron {
+  private static readonly BATCH_SIZE = 100;
+
   constructor(private readonly reconcileRecharges: ReconcileRechargesUseCase) {}
 
   @Cron(CronExpression.EVERY_MINUTE, { name: 'reconcile-recharges', timeZone: 'America/Sao_Paulo' })
   @OnOneInstance({ key: 'recharges:reconcile' })
   @WithoutOverlapping()
   async run(): Promise<void> {
-    await this.reconcileRecharges.execute({ batchSize: RECONCILE_BATCH_SIZE });
+    await this.reconcileRecharges.execute({ batchSize: ReconcileRechargesCron.BATCH_SIZE });
   }
 }
 ```
@@ -95,29 +110,29 @@ A schedule that must survive a missing app (nightly batch while the service is s
 A scheduled use-case legitimately processes a batch inside one `execute()`. It is still one use-case per action — the action is "reconcile the pending batch", not "reconcile one row". Do not split it into one use-case per item.
 
 ```ts
-export type ReconcileRechargesInput = {
-  batchSize: number;
-};
-
 @Injectable()
 export class ReconcileRechargesUseCase {
   constructor(
     private readonly repository: RechargeRepository,
     private readonly provider: TopupGateway,
     private readonly retryPolicy: RechargeRetryPolicy,
-    private readonly logger: Logger,
-  ) {}
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(ReconcileRechargesUseCase.name);
+  }
 
-  async execute(input: ReconcileRechargesInput): Promise<void> {
+  async execute(input: ReconcileRechargesInput): Promise<Result<void, BusinessError>> {
     const pending = await this.repository.claimPending(input.batchSize);
 
-    this.logger.log({ message: 'reconcile-recharges.started', count: pending.length }, ReconcileRechargesUseCase.name);
+    this.logger.log({ message: 'reconcile-recharges.started', count: pending.length });
 
     for (const recharge of pending) {
       await this.reconcileOne(recharge);
     }
 
-    this.logger.log({ message: 'reconcile-recharges.finished', count: pending.length }, ReconcileRechargesUseCase.name);
+    this.logger.log({ message: 'reconcile-recharges.finished', count: pending.length });
+
+    return Result.Ok();
   }
 
   private async reconcileOne(recharge: Recharge): Promise<void> {
@@ -126,7 +141,7 @@ export class ReconcileRechargesUseCase {
     if (status.isErr) {
       const decision = this.retryPolicy.decide(recharge);
       recharge.registerFailedAttempt(decision);
-      this.logger.log({ message: 'reconcile-recharges.attempt-failed', rechargeId: recharge.id, reason: status.error.type, decision }, ReconcileRechargesUseCase.name);
+      this.logger.log({ message: 'reconcile-recharges.attempt-failed', rechargeId: recharge.id, reason: status.error.type, decision });
       await this.repository.save(recharge);
       return;
     }
@@ -134,13 +149,17 @@ export class ReconcileRechargesUseCase {
     const applied = recharge.applyProviderStatus(status.value);
 
     if (applied.isErr) {
-      this.logger.log({ message: 'reconcile-recharges.status-rejected', rechargeId: recharge.id, reason: applied.error.type }, ReconcileRechargesUseCase.name);
+      this.logger.log({ message: 'reconcile-recharges.status-rejected', rechargeId: recharge.id, reason: applied.error.type });
       return;
     }
 
     await this.repository.save(recharge);
   }
 }
+
+export type ReconcileRechargesInput = {
+  batchSize: number;
+};
 ```
 
 - The loop body is a private method so `execute` stays at one indentation level.
@@ -151,6 +170,61 @@ export class ReconcileRechargesUseCase {
 ## Queue consumer
 
 Same shape: parse the envelope, dedupe, map to `Input`, delegate. Details on topology, routing by event type, DLQ and idempotency are in `messaging-pubsub.md` and `idempotency.md`.
+
+## Outbox handler
+
+The relay reads each committed outbox row and routes it by topic. A topic routed to a **transport** (SQS) reaches a consumer in `consumers/`. A topic routed **local** is delivered in the same process to a method decorated with `@OnOutboxMessage`, which lives in `outbox/`:
+
+```
+use-case → aggregate records the event → repository writes state + event in one transaction
+                                                      │
+                                            outbox relay (polls)
+                                                      │
+                                         route(message)
+                                          ├─ 'sqs'   recharge.reserved ───► queue ─► consumers/capture-recharge.consumer
+                                          └─ 'local' recharge.completed ──────────► outbox/notify-customer.handler
+```
+
+Route to a queue when the work moves money or is slow: it needs its own role, visibility timeout and DLQ. Route local for a light side effect, such as a customer notice, that can run where the relay runs.
+
+```ts
+/** Avisa o cliente do desfecho. Recusa do serviço (4xx) não melhora com retry: vai para a dead-letter. */
+@Injectable()
+export class NotifyCustomerHandler {
+  constructor(
+    private readonly recharges: RechargeRepository,
+    private readonly notification: NotificationClient,
+    private readonly logger: AppLogger,
+  ) {
+    this.logger = logger.forContext(NotifyCustomerHandler.name);
+  }
+
+  @OnOutboxMessage('recharge.completed', { consumer: 'notify-customer-completed' })
+  async completed(payload: { rechargeId: string }): Promise<void> {
+    const recharge = await this.recharges.findById(payload.rechargeId);
+
+    if (!recharge) {
+      throw new NonRetryableMessageError(`recharge ${payload.rechargeId} not found`);
+    }
+
+    await this.notification.send(NotifyCustomerHandler.noticeOf(recharge));
+    this.logger.log({ message: 'notify-customer.sent', rechargeId: recharge.id });
+  }
+}
+```
+
+- Same rules as a consumer: idempotent, thin, no transaction held across the external call.
+- A failure that retrying cannot fix throws `NonRetryableMessageError`. Anything else throws plainly and the relay retries.
+
+## WORKERS.md
+
+Every context with workers keeps a short `workers/WORKERS.md`. It has:
+- the table above, filled with the context's real triggers, roles and retry behaviour;
+- the routing diagram, if the context uses the outbox;
+- one line per file, giving its kind, schedule or topic, and what it does;
+- a short checklist for adding a new entry point: pick the folder, use the suffix, register it in the right role and decide the route.
+
+It is the page a reader opens to answer "what runs here without a request?"
 
 ## Where Result stops
 
@@ -163,8 +237,9 @@ At an HTTP edge, `Result` maps to a status code. At a worker edge nobody is wait
 ## Rules
 
 - Workers are thin: schedule or message in, `Input` out, call the use-case.
-- Business workers in `contexts/<ctx>/workers/`; operational jobs in `infrastructure/`.
-- `<action>.cron.ts` / `<event>.consumer.ts`.
+- Business workers in `contexts/<ctx>/workers/{crons,consumers,outbox}/`, documented in `workers/WORKERS.md`; operational jobs in `infrastructure/`.
+- `<action>.cron.ts` / `<event>.consumer.ts` / `<action>.handler.ts`.
+- Outbox handlers are input adapters in `workers/outbox/`, never in `adapters/`.
 - Every cron: `@Cron({ name, timeZone })` + `@OnOneInstance({ key })`, plus `@WithoutOverlapping()` when a run can outlast its interval. One `ScheduleModule.forRootAsync` + `LocksModule` with a Postgres store per app.
 - Items still claimed with `SKIP LOCKED` or conditional transitions.
 - Batch loops delegate the body to a private method; per-item business failures never abort the batch.
