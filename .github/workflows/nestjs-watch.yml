@@ -63,4 +63,4 @@ jobs:
 
       - name: Show why Claude failed
         if: failure() && steps.claude.outcome == 'failure'
-        run: jq -r '.[] | select(.type == "result") | .result // .errors // empty' "$RUNNER_TEMP/claude-execution-output.json"
+        run: jq -c '.[] | select(.subtype != "init")' "$RUNNER_TEMP/claude-execution-output.json" | cut -c1-2000
